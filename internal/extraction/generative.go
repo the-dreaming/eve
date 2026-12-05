@@ -41,7 +41,9 @@ func (extractor *Generative) WithDecisionRecovery(generator model.Generator) *Ge
 	return extractor
 }
 
-func (extractor *Generative) Extract(ctx context.Context, request Request) ([]knowledge.Document, error) {
+func (extractor *Generative) Extract(ctx context.Context, request Request) (_ []knowledge.Document, err error) {
+	wholeExtraction := observability.Stage(request.SessionID, "extractor")
+	defer func() { wholeExtraction(err) }()
 	ctx = observability.WithSession(ctx, request.SessionID)
 	windows := extractor.extractionWindows(request)
 	log.Printf("digest %s: stage=extraction windows=%d spine_bytes=%d", request.SessionID, len(windows), len(request.Spine))
@@ -64,8 +66,10 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) ([]kn
 			parse = windowReferences.Parse
 		}
 		log.Printf("digest %s: stage=extraction_window event=start window=%d total=%d window_bytes=%d", request.SessionID, index+1, len(windows), len(window))
+		windowStage := observability.Stage(request.SessionID, fmt.Sprintf("extraction_window_%d_of_%d", index+1, len(windows)))
 		windowCtx := observability.WithStage(ctx, fmt.Sprintf("extraction_window_%d_of_%d", index+1, len(windows)))
 		response, err := extractor.generateJSON(windowCtx, request.SessionID, label, prompt, window, parse)
+		windowStage(err)
 		if err != nil {
 			return nil, err
 		}
@@ -79,9 +83,10 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) ([]kn
 
 	ctx = observability.WithStage(ctx, "merge_and_review")
 	log.Printf("digest %s: stage=merge_and_review event=start", request.SessionID)
+	mergeAndReview := observability.Stage(request.SessionID, "merge_and_review")
+	defer func() { mergeAndReview(err) }()
 	var documents []knowledge.Document
 	var audit digest.Audit
-	var err error
 	if references != nil {
 		log.Printf("digest %s: merging extraction windows=%d", request.SessionID, len(windows))
 		documents, audit, err = digest.MergeWindowResponses(windowResponses, request.Spine)

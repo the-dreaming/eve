@@ -726,11 +726,13 @@ func RefreshEmbeddings(ctx context.Context, repository embeddingRepository, embe
 	return repository.SetEmbeddingModel(ctx, embeddingVersion)
 }
 
-func (service *Service) Digest(ctx context.Context, payload api.HookPayload) error {
+func (service *Service) Digest(ctx context.Context, payload api.HookPayload) (err error) {
 	if payload.Transcript == "" {
 		return errors.New("transcript path missing")
 	}
+	readTranscript := observability.Stage(payload.SessionID, "read_transcript")
 	transcript, err := os.ReadFile(payload.Transcript)
+	readTranscript(err)
 	if err != nil {
 		return err
 	}
@@ -755,7 +757,9 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) err
 		return nil
 	}
 	log.Printf("digest %s: stage=transcript event=loaded transcript_bytes=%d", sessionID, len(transcript))
+	prepareTranscript := observability.Stage(sessionID, "prepare_transcript")
 	spine := digest.TranscriptSpine(transcript)
+	prepareTranscript(nil)
 	log.Printf("digest %s: stage=transcript event=prepared spine_bytes=%d", sessionID, len(spine))
 	ctx = observability.WithSession(ctx, sessionID)
 	project := projectName(payload.CWD)
@@ -764,23 +768,31 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) err
 		log.Printf("digest %s: skipped extraction spine_characters=%d minimum=%d stored=0", sessionID, len(spine), minimumSpineCharacters)
 		return service.repository.CommitSession(ctx, knowledge.SessionCommit{SessionID: sessionID, TranscriptHash: transcriptHash, Source: source})
 	}
+	extract := observability.Stage(sessionID, "extraction")
 	documents, err := service.extractor.Extract(ctx, extraction.Request{SessionID: sessionID, Provider: payload.Source, Project: project, Spine: spine, DatabasePath: service.runtime.DatabasePath, ServiceLogPath: service.runtime.ServiceLogPath})
+	extract(err)
 	if err != nil {
 		return err
 	}
 	log.Printf("digest %s: stage=embeddings event=start records=%d", sessionID, len(documents))
+	embeddings := observability.Stage(sessionID, "embeddings")
 	embeddingStarted := time.Now()
 	if err := service.prepareDocuments(ctx, documents, source); err != nil {
+		embeddings(err)
 		return err
 	}
 	embeddingDuration := time.Since(embeddingStarted)
+	embeddings(nil)
 	log.Printf("digest %s: stage=deduplication event=start records=%d", sessionID, len(documents))
+	deduplication := observability.Stage(sessionID, "deduplication")
 	deduplicationStarted := time.Now()
 	documents, err = service.deduplicateSourceDocuments(observability.WithStage(ctx, "deduplication"), documents, source)
 	if err != nil {
+		deduplication(err)
 		return err
 	}
 	deduplicationDuration := time.Since(deduplicationStarted)
+	deduplication(nil)
 	for index := range documents {
 		documents[index].Metadata["transcript_hash"] = transcriptHash
 	}
@@ -790,17 +802,23 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) err
 	}
 	candidates, allowedPairs := reconciliationCandidates(documents, stored, source)
 	log.Printf("digest %s: stage=reconciliation event=start records=%d candidates=%d", sessionID, len(documents), len(candidates))
+	reconcileStage := observability.Stage(sessionID, "reconciliation")
 	reconciliationStarted := time.Now()
 	actions, err := service.reconciler.Reconcile(observability.WithStage(ctx, "reconciliation"), reconciliation.Request{SessionID: sessionID, Provider: payload.Source, Project: project, New: documents, Existing: candidates, AllowedPairs: allowedPairs})
 	if err != nil {
+		reconcileStage(err)
 		return err
 	}
 	reconciliationDuration := time.Since(reconciliationStarted)
+	reconcileStage(nil)
 	supersessions := resolveSupersessions(actions, documents, candidates)
 	log.Printf("digest %s: stage=commit event=start records=%d", sessionID, len(documents))
+	commit := observability.Stage(sessionID, "commit")
 	if err := service.repository.CommitSession(ctx, knowledge.SessionCommit{SessionID: sessionID, TranscriptHash: transcriptHash, Source: source, Documents: documents, Supersessions: supersessions}); err != nil {
+		commit(err)
 		return err
 	}
+	commit(nil)
 	log.Printf("digest %s: stored=%d reconciliation_candidates=%d superseded=%d embeddings=%s deduplication=%s reconciliation=%s", sessionID, len(documents), len(candidates), len(supersessions), embeddingDuration.Round(time.Millisecond), deduplicationDuration.Round(time.Millisecond), reconciliationDuration.Round(time.Millisecond))
 	return nil
 }
