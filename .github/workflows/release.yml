@@ -97,7 +97,7 @@ jobs:
         run: ./scripts/build-eve.sh
       - name: Test
         run: |
-          export PKG_CONFIG_PATH="${TMPDIR:-/tmp}/eve-go-llama-v0.0.11/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export PKG_CONFIG_PATH="${TMPDIR:-/tmp}/eve-go-llama-v0.1.0/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
           go test ./...
       - name: Package artifact
         run: tar -C dist -czf "eve-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" eve

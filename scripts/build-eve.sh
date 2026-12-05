@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LLAMA_VERSION="v0.0.11"
+LLAMA_VERSION="v0.1.0"
 BUILD_TMP="${EVE_LLAMA_BUILD_DIR:-${TMPDIR:-/tmp}/eve-go-llama-${LLAMA_VERSION}}"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty)}"
 COMMIT="${COMMIT:-$(git -C "$ROOT" rev-parse --short HEAD)}"
@@ -10,7 +10,7 @@ BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 
 clone_llama() {
   git clone --depth 1 --branch "$LLAMA_VERSION" \
-    https://github.com/mutablelogic/go-llama.git "$BUILD_TMP"
+    https://github.com/the-dreaming/go-llama.git "$BUILD_TMP"
 }
 
 if [[ -e "$BUILD_TMP" ]]; then
@@ -31,7 +31,7 @@ fi
 cd "$BUILD_TMP"
 BUILD_TMP="$(pwd -P)"
 build_pinned_llama_cpp_revision() {
-  local cmake_flags="-DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF"
+  local cmake_flags="-DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF"
   local -a build_arguments=(-o submodule -o go-tidy)
 
   if [[ "${EVE_PORTABLE:-0}" == "1" ]]; then
