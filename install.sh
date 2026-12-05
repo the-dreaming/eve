@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPOSITORY="${EVE_REPOSITORY:-gleison/eve}"
+REPOSITORY="${EVE_REPOSITORY:-the-dreaming/eve}"
 VERSION="latest"
 PREFIX="/usr/local"
 USER_INSTALL=0

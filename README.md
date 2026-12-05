@@ -19,13 +19,13 @@ Setup needs internet access to download the default embedding model (about 639 M
 The installer detects macOS or Linux and the current CPU architecture, downloads the matching release, verifies its SHA-256 checksum, and installs Eve atomically in `/usr/local/bin`:
 
 ```sh
-curl -fsSL https://github.com/gleison/eve/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/the-dreaming/eve/releases/latest/download/install.sh | sh
 ```
 
 In an interactive terminal, the installer asks whether to start setup. Use `--user` to install in `~/.local/bin` without elevated permissions, or `--prefix` to choose another location:
 
 ```sh
-curl -fsSL https://github.com/gleison/eve/releases/latest/download/install.sh | sh -s -- --user
+curl -fsSL https://github.com/the-dreaming/eve/releases/latest/download/install.sh | sh -s -- --user
 ```
 
 The installer does not change `PATH`. For a user installation, ensure `~/.local/bin` is included in your shell startup file, then open a new shell:
@@ -46,6 +46,10 @@ Requirements: Go 1.25.5+, Git, Make, CMake, a C/C++ compiler, `pkg-config`, and 
 ```
 
 The build script compiles the native runtime for the current operating system and architecture and embeds the Git version, commit, and build date. Set `EVE_LLAMA_BUILD_DIR` to reuse a local checkout at the pinned go-llama tag. The developer install script replaces the executable atomically and reloads an existing user service; this matters on macOS, where overwriting a binary used by a LaunchAgent can make the kernel reject it with `OS_REASON_CODESIGNING`. Set `EVE_BIN_DIR` to choose a development install location. On Windows, the native build still requires manual CMake, compiler, and pkg-config setup.
+
+## Publishing a release
+
+Run the **Release** workflow from the `main` branch in GitHub Actions. Select `explicit` and provide a version such as `v0.1.0` for the first release; subsequent releases can increment `patch` or `minor`. The workflow builds and tests macOS and Linux binaries for amd64 and arm64, then publishes their archives, `checksums.txt`, and `install.sh` to the GitHub release. The tag is created only after all builds succeed.
 
 ## Setup and use
 

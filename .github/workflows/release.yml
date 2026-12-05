@@ -1,16 +1,62 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      increment:
+        description: Version to publish
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - explicit
+      version:
+        description: Explicit stable version (required for the first release or when increment is explicit)
+        type: string
+        required: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out main and all tags
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          fetch-depth: 0
+
+      - name: Select version
+        id: version
+        env:
+          INCREMENT: ${{ inputs.increment }}
+          EXPLICIT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$INCREMENT" == "explicit" ]]; then
+            [[ -n "$EXPLICIT_VERSION" ]] || { echo 'An explicit version is required.' >&2; exit 1; }
+            requested="$EXPLICIT_VERSION"
+          else
+            [[ -z "$EXPLICIT_VERSION" ]] || { echo 'Choose explicit when providing a version.' >&2; exit 1; }
+            requested="$INCREMENT"
+          fi
+          echo "version=$(./scripts/version.sh "$requested")" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -30,33 +76,31 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
+        env:
+          GIT_DEFAULT_HASH: sha256
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
-
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config
-
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
         run: brew install cmake pkg-config
-
       - name: Build Eve
         env:
-          VERSION: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
           COMMIT: ${{ github.sha }}
           BUILD_JOBS: "-j2"
           EVE_PORTABLE: "1"
         run: ./scripts/build-eve.sh
-
+      - name: Test
+        run: |
+          export PKG_CONFIG_PATH="${TMPDIR:-/tmp}/eve-go-llama-v0.0.11/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          go test ./...
       - name: Package artifact
         run: tar -C dist -czf "eve-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" eve
-
       - uses: actions/upload-artifact@v4
         with:
           name: eve-${{ matrix.os }}-${{ matrix.arch }}
@@ -65,23 +109,33 @@ jobs:
 
   publish:
     name: Publish release
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out release commit
+        uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-
       - name: Generate checksums
         working-directory: artifacts
         run: sha256sum eve-*.tar.gz > checksums.txt
-
-      - name: Create GitHub release
+      - name: Create and push tag
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$VERSION" -m "Release $VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/$VERSION"
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${{ github.ref_name }}" artifacts/* install.sh --verify-tag --generate-notes --title "Eve ${{ github.ref_name }}"
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh release create "$VERSION" artifacts/* install.sh --verify-tag --generate-notes --title "Eve $VERSION"

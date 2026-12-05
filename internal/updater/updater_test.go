@@ -3,7 +3,7 @@ package updater
 import "testing"
 
 func TestInstallerComesFromLatestRelease(t *testing.T) {
-	if InstallerURL != "https://github.com/gleison/eve/releases/latest/download/install.sh" {
+	if InstallerURL != "https://github.com/the-dreaming/eve/releases/latest/download/install.sh" {
 		t.Fatalf("InstallerURL = %q", InstallerURL)
 	}
 }

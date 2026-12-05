@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const InstallerURL = "https://github.com/gleison/eve/releases/latest/download/install.sh"
+const InstallerURL = "https://github.com/the-dreaming/eve/releases/latest/download/install.sh"
 
 func Run(input io.Reader, output, errorOutput io.Writer) error {
 	executable, err := os.Executable()
