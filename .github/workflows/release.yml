@@ -118,7 +118,7 @@ jobs:
           GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
