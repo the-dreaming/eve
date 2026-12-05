@@ -32,7 +32,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out main and all tags
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         env:
           GIT_DEFAULT_HASH: sha256
         with:
@@ -75,10 +75,10 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         env:
           GIT_DEFAULT_HASH: sha256
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache: true
@@ -101,7 +101,7 @@ jobs:
           go test ./...
       - name: Package artifact
         run: tar -C dist -czf "eve-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" eve
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: eve-${{ matrix.os }}-${{ matrix.arch }}
           path: eve-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
@@ -113,12 +113,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out release commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         env:
           GIT_DEFAULT_HASH: sha256
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           path: artifacts
           merge-multiple: true
