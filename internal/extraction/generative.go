@@ -13,6 +13,7 @@ import (
 	"eve/internal/digest"
 	"eve/internal/knowledge"
 	"eve/internal/model"
+	"eve/internal/observability"
 )
 
 type Generative struct {
@@ -32,16 +33,18 @@ const (
 var _ Extractor = (*Generative)(nil)
 
 func NewGenerative(generator, reviewer, verifier model.Generator) *Generative {
-	return &Generative{generator: generator, reviewer: reviewer, verifier: verifier, windowCharacters: defaultWindowBytes, overlapCharacters: defaultOverlapBytes}
+	return &Generative{generator: observability.Generator(generator, "extraction"), reviewer: observability.Generator(reviewer, "review"), verifier: observability.Generator(verifier, "grounding"), windowCharacters: defaultWindowBytes, overlapCharacters: defaultOverlapBytes}
 }
 
 func (extractor *Generative) WithDecisionRecovery(generator model.Generator) *Generative {
-	extractor.decisionReviewer = generator
+	extractor.decisionReviewer = observability.Generator(generator, "decision_recovery")
 	return extractor
 }
 
 func (extractor *Generative) Extract(ctx context.Context, request Request) ([]knowledge.Document, error) {
+	ctx = observability.WithSession(ctx, request.SessionID)
 	windows := extractor.extractionWindows(request)
+	log.Printf("digest %s: stage=extraction windows=%d spine_bytes=%d", request.SessionID, len(windows), len(request.Spine))
 	responses := make([]string, 0, len(windows))
 	var references digest.EvidenceReferences
 	var windowResponses []digest.WindowResponse
@@ -60,10 +63,13 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) ([]kn
 			prompt = extractionGuidance + "\n\n" + digest.ReferencedPrompt(request.Project, numbered)
 			parse = windowReferences.Parse
 		}
-		response, err := extractor.generateJSON(ctx, request.SessionID, label, prompt, window, parse)
+		log.Printf("digest %s: stage=extraction_window event=start window=%d total=%d window_bytes=%d", request.SessionID, index+1, len(windows), len(window))
+		windowCtx := observability.WithStage(ctx, fmt.Sprintf("extraction_window_%d_of_%d", index+1, len(windows)))
+		response, err := extractor.generateJSON(windowCtx, request.SessionID, label, prompt, window, parse)
 		if err != nil {
 			return nil, err
 		}
+		log.Printf("digest %s: stage=extraction_window event=complete window=%d total=%d", request.SessionID, index+1, len(windows))
 		if references != nil {
 			windowResponses = append(windowResponses, digest.WindowResponse{Text: response, References: windowReferences})
 		} else {
@@ -71,6 +77,8 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) ([]kn
 		}
 	}
 
+	ctx = observability.WithStage(ctx, "merge_and_review")
+	log.Printf("digest %s: stage=merge_and_review event=start", request.SessionID)
 	var documents []knowledge.Document
 	var audit digest.Audit
 	var err error
@@ -81,7 +89,7 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) ([]kn
 		response := responses[0]
 		if len(responses) > 1 {
 			log.Printf("digest %s: consolidating extraction provider=%s windows=%d spine_characters=%d", request.SessionID, request.Provider, len(windows), len(request.Spine))
-			response, err = extractor.consolidate(ctx, request, responses)
+			response, err = extractor.consolidate(observability.WithStage(ctx, "consolidation"), request, responses)
 			if err != nil {
 				return nil, err
 			}
@@ -92,19 +100,22 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) ([]kn
 		return nil, fmt.Errorf("validate final digest response: %w", err)
 	}
 	if references != nil {
-		documents, err = extractor.reviewCurrentFacts(ctx, request, documents, references, &audit)
+		log.Printf("digest %s: stage=fact_review event=start records=%d", request.SessionID, len(documents))
+		documents, err = extractor.reviewCurrentFacts(observability.WithStage(ctx, "fact_review"), request, documents, references, &audit)
 		if err != nil {
 			return nil, err
 		}
 		if extractor.verifier != nil {
 			documents = checkRuntimeClaims(request, documents, references, &audit)
 			if extractor.decisionReviewer != nil {
-				documents, err = extractor.recoverDecisions(ctx, request, documents, references, &audit)
+				log.Printf("digest %s: stage=decision_recovery event=start", request.SessionID)
+				documents, err = extractor.recoverDecisions(observability.WithStage(ctx, "decision_recovery"), request, documents, references, &audit)
 				if err != nil {
 					return nil, err
 				}
 			}
-			documents, err = extractor.verifyGrounding(ctx, request, documents, references, &audit)
+			log.Printf("digest %s: stage=grounding event=start records=%d", request.SessionID, len(documents))
+			documents, err = extractor.verifyGrounding(observability.WithStage(ctx, "grounding"), request, documents, references, &audit)
 			if err != nil {
 				return nil, err
 			}

@@ -10,6 +10,7 @@ import (
 
 	"eve/internal/knowledge"
 	"eve/internal/model"
+	"eve/internal/observability"
 )
 
 const JSONSchema = `{"type":"object","additionalProperties":false,"required":["actions"],"properties":{"actions":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["new_source_id","existing_source_id","relation"],"properties":{"new_source_id":{"type":"string"},"existing_source_id":{"type":"string"},"relation":{"type":"string","enum":["duplicate","supersedes"]}}}}}}`
@@ -21,10 +22,11 @@ type Generative struct {
 var _ Reconciler = (*Generative)(nil)
 
 func NewGenerative(generator model.Generator) *Generative {
-	return &Generative{generator: generator}
+	return &Generative{generator: observability.Generator(generator, "reconciliation")}
 }
 
 func (reconciler *Generative) Reconcile(ctx context.Context, request Request) ([]Action, error) {
+	ctx = observability.WithSession(ctx, request.SessionID)
 	request, pairs := eligibleRequest(request)
 	if pairs == "" {
 		return nil, nil

@@ -94,6 +94,10 @@ func TestGenerativeRetriesInvalidResponse(t *testing.T) {
 		t.Fatalf("calls=%d documents=%#v", generator.calls, documents)
 	}
 	for _, want := range []string{
+		"stage=extraction windows=1",
+		"stage=extraction_window event=start window=1 total=1",
+		"stage=extraction_window event=complete window=1 total=1",
+		`event=start session="session" stage="extraction_window_1_of_1" role=extraction`,
 		"invalid structured response",
 		"extraction provider=codex windows=1 candidates=1 accepted=1 rejected=0",
 		"candidates_by_kind=fact:1 accepted_by_kind=fact:1 accepted_by_scope=project:1 rejection_reasons=none",

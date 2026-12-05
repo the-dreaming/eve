@@ -26,6 +26,7 @@ import (
 	"eve/internal/extraction"
 	"eve/internal/knowledge"
 	"eve/internal/model"
+	"eve/internal/observability"
 	"eve/internal/reconciliation"
 	"eve/internal/retrieval"
 )
@@ -753,7 +754,10 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) err
 		log.Printf("digest %s: skipped unchanged transcript source=%s", sessionID, payload.Source)
 		return nil
 	}
+	log.Printf("digest %s: stage=transcript event=loaded transcript_bytes=%d", sessionID, len(transcript))
 	spine := digest.TranscriptSpine(transcript)
+	log.Printf("digest %s: stage=transcript event=prepared spine_bytes=%d", sessionID, len(spine))
+	ctx = observability.WithSession(ctx, sessionID)
 	project := projectName(payload.CWD)
 	source := newKnowledgeSource("session", sessionID, payload.Source, project, "Session "+sessionID, spine, sessionTimestamp)
 	if len(spine) < minimumSpineCharacters {
@@ -764,13 +768,15 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) err
 	if err != nil {
 		return err
 	}
+	log.Printf("digest %s: stage=embeddings event=start records=%d", sessionID, len(documents))
 	embeddingStarted := time.Now()
 	if err := service.prepareDocuments(ctx, documents, source); err != nil {
 		return err
 	}
 	embeddingDuration := time.Since(embeddingStarted)
+	log.Printf("digest %s: stage=deduplication event=start records=%d", sessionID, len(documents))
 	deduplicationStarted := time.Now()
-	documents, err = service.deduplicateSourceDocuments(ctx, documents, source)
+	documents, err = service.deduplicateSourceDocuments(observability.WithStage(ctx, "deduplication"), documents, source)
 	if err != nil {
 		return err
 	}
@@ -783,13 +789,15 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) err
 		return err
 	}
 	candidates, allowedPairs := reconciliationCandidates(documents, stored, source)
+	log.Printf("digest %s: stage=reconciliation event=start records=%d candidates=%d", sessionID, len(documents), len(candidates))
 	reconciliationStarted := time.Now()
-	actions, err := service.reconciler.Reconcile(ctx, reconciliation.Request{SessionID: sessionID, Provider: payload.Source, Project: project, New: documents, Existing: candidates, AllowedPairs: allowedPairs})
+	actions, err := service.reconciler.Reconcile(observability.WithStage(ctx, "reconciliation"), reconciliation.Request{SessionID: sessionID, Provider: payload.Source, Project: project, New: documents, Existing: candidates, AllowedPairs: allowedPairs})
 	if err != nil {
 		return err
 	}
 	reconciliationDuration := time.Since(reconciliationStarted)
 	supersessions := resolveSupersessions(actions, documents, candidates)
+	log.Printf("digest %s: stage=commit event=start records=%d", sessionID, len(documents))
 	if err := service.repository.CommitSession(ctx, knowledge.SessionCommit{SessionID: sessionID, TranscriptHash: transcriptHash, Source: source, Documents: documents, Supersessions: supersessions}); err != nil {
 		return err
 	}

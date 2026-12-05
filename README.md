@@ -1,12 +1,8 @@
-<p align="center">
-  <img src="assets/icons/eve.png" alt="Eve brain with internal connections" width="300">
-</p>
-
-<h1 align="center">Eve</h1>
-
-<p align="center"><strong>Your local second brain for Claude Code and Codex.</strong></p>
+# Eve
 
 A local knowledge base for Claude Code and Codex. A Go service keeps the embedding model loaded; hooks make short calls to the service to load bounded project context when a session starts, retrieve context before a prompt, and digest the session when it ends. Session extraction can run through the agent that created the transcript or through a local GGUF model.
+
+**Reference:** Eve is the first woman of humanity and an immortal resident of the Dreaming. She acts as a keeper of stories and lives as a recluse in a cave within Morpheus's realm. Surrounded by ravens, she spends her time telling dark tales and safeguarding ancient memories inside her cave.
 
 ## Requirements
 
