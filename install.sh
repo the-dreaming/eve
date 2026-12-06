@@ -93,6 +93,10 @@ TEMPORARY_TARGET="$TARGET_DIRECTORY/.eve.new.$$"
 
 install_binary() {
   install -d "$TARGET_DIRECTORY"
+  if [ -d "$TEMPORARY_DIRECTORY/eve-libs-b12910" ] && [ ! -d "$TARGET_DIRECTORY/eve-libs-b12910" ]; then
+    cp -R "$TEMPORARY_DIRECTORY/eve-libs-b12910" "$TARGET_DIRECTORY/.eve-libs-b12910.$$"
+    mv "$TARGET_DIRECTORY/.eve-libs-b12910.$$" "$TARGET_DIRECTORY/eve-libs-b12910"
+  fi
   install -m 0755 "$TEMPORARY_DIRECTORY/eve" "$TEMPORARY_TARGET"
   mv -f "$TEMPORARY_TARGET" "$TARGET"
 }
@@ -103,6 +107,10 @@ elif [ "$USER_INSTALL" -eq 1 ]; then
   install_binary
 elif command -v sudo >/dev/null 2>&1; then
   sudo install -d "$TARGET_DIRECTORY"
+  if [ -d "$TEMPORARY_DIRECTORY/eve-libs-b12910" ] && [ ! -d "$TARGET_DIRECTORY/eve-libs-b12910" ]; then
+    sudo cp -R "$TEMPORARY_DIRECTORY/eve-libs-b12910" "$TARGET_DIRECTORY/.eve-libs-b12910.$$"
+    sudo mv "$TARGET_DIRECTORY/.eve-libs-b12910.$$" "$TARGET_DIRECTORY/eve-libs-b12910"
+  fi
   sudo install -m 0755 "$TEMPORARY_DIRECTORY/eve" "$TEMPORARY_TARGET"
   sudo mv -f "$TEMPORARY_TARGET" "$TARGET"
 else

@@ -2,55 +2,43 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LLAMA_VERSION="v0.1.0"
-BUILD_TMP="${EVE_LLAMA_BUILD_DIR:-${TMPDIR:-/tmp}/eve-go-llama-${LLAMA_VERSION}}"
 VERSION="${VERSION:-$(git -C "$ROOT" describe --tags --always --dirty)}"
 COMMIT="${COMMIT:-$(git -C "$ROOT" rev-parse --short HEAD)}"
 BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+LLAMA_VERSION="b12910"
+LLAMA_REVISION="6d0716cff4966cb587c758b1c1baec13ee950fcd"
+BUILD_DIR="${EVE_LLAMA_BUILD_DIR:-${TMPDIR:-/tmp}/eve-llama.cpp-${LLAMA_VERSION}}"
 
-clone_llama() {
-  git clone --depth 1 --branch "$LLAMA_VERSION" \
-    https://github.com/the-dreaming/go-llama.git "$BUILD_TMP"
+use_fresh_checkout() {
+  BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/eve-native-clean.XXXXXX")/llama.cpp"
+  printf 'Downloading llama.cpp %s into %s; existing checkouts are preserved.\n' "$LLAMA_VERSION" "$BUILD_DIR" >&2
 }
 
-if [[ -e "$BUILD_TMP" ]]; then
-  if ! git -C "$BUILD_TMP" rev-parse --verify HEAD >/dev/null 2>&1 ||
-      [[ -n "$(git -C "$BUILD_TMP" rev-parse --show-prefix)" ]]; then
-    printf 'Ignoring invalid go-llama checkout at %s\n' "$BUILD_TMP" >&2
-    BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/eve-go-llama-${LLAMA_VERSION}.XXXXXX")"
-    clone_llama
-  elif ! pinned_commit="$(git -C "$BUILD_TMP" rev-parse --verify "refs/tags/$LLAMA_VERSION^{commit}" 2>/dev/null)" ||
-      [[ "$(git -C "$BUILD_TMP" rev-parse HEAD)" != "$pinned_commit" ]]; then
-    printf 'Expected a go-llama checkout at %s in %s\n' "$LLAMA_VERSION" "$BUILD_TMP" >&2
+if [[ "${EVE_LLAMA_FRESH:-0}" == "1" ]]; then
+  use_fresh_checkout
+elif [[ -e "$BUILD_DIR" ]] && {
+  ! git -C "$BUILD_DIR" rev-parse --verify HEAD >/dev/null 2>&1 ||
+  [[ -n "$(git -C "$BUILD_DIR" rev-parse --show-prefix)" ]] ||
+  [[ "$(git -C "$BUILD_DIR" rev-parse HEAD)" != "$LLAMA_REVISION" ]]
+}; then
+  printf 'The checkout at %s is incomplete or is not llama.cpp %s (%s).\n' "$BUILD_DIR" "$LLAMA_VERSION" "$LLAMA_REVISION" >&2
+  printf 'Download the correct version into a new directory? Existing files will not be changed. [y/N] ' >&2
+  if [[ -t 0 ]] && read -r answer && [[ "$answer" =~ ^([yY]|[yY][eE][sS]|[sS]|[sS][iI][mM])$ ]]; then
+    use_fresh_checkout
+  else
+    printf '\nTo download and build a clean checkout, run:\n  EVE_LLAMA_FRESH=1 ./scripts/build-eve.sh\n' >&2
     exit 1
   fi
-else
-  clone_llama
 fi
 
-cd "$BUILD_TMP"
-BUILD_TMP="$(pwd -P)"
-build_pinned_llama_cpp_revision() {
-  local cmake_flags="-DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF"
-  local -a build_arguments=(-o submodule -o go-tidy)
+LUCIEN_DIR="$(cd "$ROOT" && go list -m -f '{{.Dir}}' github.com/the-dreaming/lucien)"
 
-  if [[ "${EVE_PORTABLE:-0}" == "1" ]]; then
-    cmake_flags+=" -DGGML_NATIVE=OFF"
-  fi
-  if [[ -n "${BUILD_JOBS:-}" ]]; then
-    build_arguments+=("BUILD_JOBS=$BUILD_JOBS")
-  fi
-  build_arguments+=("CMAKE_FLAGS=$cmake_flags" wrapper)
-
-  git submodule update --init --recursive
-  make "${build_arguments[@]}"
-}
-
-build_pinned_llama_cpp_revision
-
+LUCIEN_LLAMA_BUILD_DIR="$BUILD_DIR" LUCIEN_PORTABLE="${EVE_PORTABLE:-0}" \
+  bash "$LUCIEN_DIR/scripts/build-native.sh"
 mkdir -p "$ROOT/dist"
-PKG_CONFIG_PATH="$BUILD_TMP/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
-  go build -C "$ROOT" \
-    -ldflags "-X eve/internal/buildinfo.Version=$VERSION -X eve/internal/buildinfo.Commit=$COMMIT -X eve/internal/buildinfo.Date=$BUILD_DATE" \
-    -o "$ROOT/dist/eve" ./cmd/eve
+rm -rf "$ROOT/dist/eve-libs-b12910"
+cp -R "$BUILD_DIR/build/install/lib" "$ROOT/dist/eve-libs-b12910"
+CGO_ENABLED=0 go build -C "$ROOT" \
+  -ldflags "-X eve/internal/buildinfo.Version=$VERSION -X eve/internal/buildinfo.Commit=$COMMIT -X eve/internal/buildinfo.Date=$BUILD_DATE" \
+  -o "$ROOT/dist/eve" ./cmd/eve
 printf 'Built %s\n' "$ROOT/dist/eve"

@@ -6,7 +6,7 @@ A local knowledge base for Claude Code and Codex. A Go service keeps the embeddi
 
 ## Requirements
 
-Release binaries support macOS and Linux on amd64 and arm64. Install and authenticate at least one supported agent CLI—Codex or Claude Code—before running setup. The selected CLI must be in `~/.local/bin` or on the background service's `PATH`, not only on an interactive shell-specific path. Linux requires a working systemd user session because Eve runs as a user service.
+Release binaries support macOS and Linux on amd64 and arm64. Linux requires the system libffi runtime (for example, `libffi8` on Ubuntu). Install and authenticate at least one supported agent CLI—Codex or Claude Code—before running setup. The selected CLI must be in `~/.local/bin` or on the background service's `PATH`, not only on an interactive shell-specific path. Linux requires a working systemd user session because Eve runs as a user service.
 
 Setup needs internet access to download the default embedding model (about 639 MB). Extraction and reconciliation invoke the selected agent CLI, so any network access, processing, and retention by its configured provider follow that provider's settings and policies.
 
@@ -34,14 +34,22 @@ After setup, running `eve` with no arguments shows the current installation stat
 
 ## Build from source
 
-Requirements: Go 1.25.5+, Git, Make, CMake, a C/C++ compiler, `pkg-config`, and the runtime prerequisites above. Generation, embeddings, and adaptive resource control use [Lucien](https://github.com/the-dreaming/lucien) and its `llama.cpp` runtime. Build the native dependencies as described in the Lucien README before running `go test ./...`.
+Requirements: Go 1.26+, Git, CMake, a C/C++ compiler, and the runtime prerequisites above. Generation, embeddings, and adaptive resource control use [Lucien](https://github.com/the-dreaming/lucien) and its `llama.cpp` runtime. Unit tests need no native build: run `CGO_ENABLED=0 go test ./...`.
 
 ```sh
 ./scripts/build-eve.sh
 ./scripts/install-eve.sh
 ```
 
-The build script compiles the native runtime for the current operating system and architecture and embeds the Git version, commit, and build date. Set `EVE_LLAMA_BUILD_DIR` to reuse a local checkout at the pinned go-llama tag. The developer install script replaces the executable atomically and reloads an existing user service; this matters on macOS, where overwriting a binary used by a LaunchAgent can make the kernel reject it with `OS_REASON_CODESIGNING`. Set `EVE_BIN_DIR` to choose a development install location. On Windows, the native build still requires manual CMake, compiler, and pkg-config setup.
+The build script compiles the pinned llama.cpp shared libraries for the current operating system and architecture and embeds the Git version, commit, and build date. Set `EVE_LLAMA_BUILD_DIR` to reuse a checkout, `EVE_LLAMA_FRESH=1` to download and build a clean checkout without changing existing directories, `EVE_PORTABLE=1` to disable machine-specific CPU optimizations, and `BUILD_JOBS` to limit parallelism. Eve loads the bundled libraries next to the executable, unless `LUCIEN_LLAMA_LIB` specifies a compatible library directory. The developer install script replaces the executable atomically and reloads an existing user service; this matters on macOS, where overwriting a binary used by a LaunchAgent can make the kernel reject it with `OS_REASON_CODESIGNING`. Set `EVE_BIN_DIR` to choose a development install location. Windows native execution is not validated.
+
+To validate embeddings and structured generation with the real default models (the test may download missing models):
+
+```sh
+LUCIEN_LLAMA_LIB="$PWD/dist/eve-libs-b12910" \
+  EVE_TEST_MODEL_CACHE="/path/to/models" \
+  CGO_ENABLED=0 go test -v -timeout 10m -run TestLocalInferenceIntegration ./internal/model
+```
 
 ## Publishing a release
 

@@ -116,11 +116,15 @@ func validateGeneration(ctx context.Context, generator model.Generator) error {
 }
 
 func Uninstall(executable string, purge bool) error {
+	return uninstallAfterServiceStopped(executable, purge, platform.UninstallService)
+}
+
+func uninstallAfterServiceStopped(executable string, purge bool, stopService func() error) error {
+	if err := stopService(); err != nil {
+		return wrapUninstallError("remove service", err)
+	}
 	var uninstallErrors []error
-	uninstallErrors = append(uninstallErrors,
-		wrapUninstallError("remove service", platform.UninstallService()),
-		wrapUninstallError("remove hooks", hook.RemoveAll()),
-	)
+	uninstallErrors = append(uninstallErrors, wrapUninstallError("remove hooks", hook.RemoveAll()))
 	if purge {
 		dataDirectory, err := platform.AppDataDir()
 		if err != nil {

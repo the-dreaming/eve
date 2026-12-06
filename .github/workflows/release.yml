@@ -84,23 +84,23 @@ jobs:
           cache: true
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y build-essential cmake pkg-config
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake libffi8
       - name: Install macOS build dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake pkg-config
+        run: brew install cmake
       - name: Build Eve
         env:
           VERSION: ${{ needs.version.outputs.version }}
           COMMIT: ${{ github.sha }}
-          BUILD_JOBS: "-j2"
+          BUILD_JOBS: "2"
           EVE_PORTABLE: "1"
         run: ./scripts/build-eve.sh
       - name: Test
         run: |
-          export PKG_CONFIG_PATH="${TMPDIR:-/tmp}/eve-go-llama-v0.1.0/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          go test ./...
+          bash scripts/build-eve_test.sh
+          CGO_ENABLED=0 go test ./...
       - name: Package artifact
-        run: tar -C dist -czf "eve-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" eve
+        run: tar -C dist -czf "eve-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" eve eve-libs-b12910
       - uses: actions/upload-artifact@v6
         with:
           name: eve-${{ matrix.os }}-${{ matrix.arch }}

@@ -403,14 +403,16 @@ func UninstallService() error {
 	switch runtime.GOOS {
 	case "darwin":
 		path := filepath.Join(home, "Library", "LaunchAgents", "com.eve.service.plist")
-		_ = exec.Command("launchctl", "unload", path).Run()
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return uninstallLaunchAgent(path, fmt.Sprintf("gui/%d/com.eve.service", os.Getuid()), func(arguments ...string) ([]byte, error) {
+			return exec.Command("launchctl", arguments...).CombinedOutput()
+		})
+	case "linux":
+		if output, err := exec.Command("systemctl", "--user", "disable", "--now", "eve.service").CombinedOutput(); err != nil {
+			return fmt.Errorf("stop and disable eve.service: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		if err := os.Remove(filepath.Join(home, ".config", "systemd", "user", "eve.service")); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		return nil
-	case "linux":
-		_ = exec.Command("systemctl", "--user", "disable", "--now", "eve.service").Run()
-		_ = os.Remove(filepath.Join(home, ".config", "systemd", "user", "eve.service"))
 		return exec.Command("systemctl", "--user", "daemon-reload").Run()
 	case "windows":
 		return exec.Command("schtasks", "/Delete", "/F", "/TN", "EveService").Run()

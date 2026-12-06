@@ -41,6 +41,7 @@ import (
 var errUnknownCommand = errors.New("unknown command")
 
 func main() {
+	configureNativeLibraries()
 	if len(os.Args) > 1 && os.Args[1] == "hook" {
 		action := ""
 		source := ""
@@ -65,6 +66,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, "eve:", err)
 		os.Exit(1)
 	}
+}
+
+func configureNativeLibraries() {
+	if os.Getenv("LUCIEN_LLAMA_LIB") != "" {
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return
+	}
+	if directory := nativeLibraryDirectory(executable); directory != "" {
+		_ = os.Setenv("LUCIEN_LLAMA_LIB", directory)
+	}
+}
+
+func nativeLibraryDirectory(executable string) string {
+	directory := filepath.Join(filepath.Dir(executable), "eve-libs-b12910")
+	if info, err := os.Stat(directory); err == nil && info.IsDir() {
+		return directory
+	}
+	return ""
 }
 
 func run(command string, arguments []string) error {

@@ -7,6 +7,10 @@ TARGET="$TARGET_DIR/eve"
 TEMPORARY="$TARGET_DIR/.eve.new.$$"
 
 mkdir -p "$TARGET_DIR"
+if [[ ! -d "$TARGET_DIR/eve-libs-b12910" ]]; then
+  cp -R "$ROOT/dist/eve-libs-b12910" "$TARGET_DIR/.eve-libs-b12910.$$"
+  mv "$TARGET_DIR/.eve-libs-b12910.$$" "$TARGET_DIR/eve-libs-b12910"
+fi
 trap 'rm -f "$TEMPORARY"' EXIT
 install -m 0755 "$ROOT/dist/eve" "$TEMPORARY"
 mv -f "$TEMPORARY" "$TARGET"
