@@ -35,8 +35,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/the-dreaming/go-llama v0.1.0 h1:POi8JqnOrf6G+n9J4b2YU4H8yfsI9Rw4RzU9Whj4eic=
 github.com/the-dreaming/go-llama v0.1.0/go.mod h1:hPZfdNutr2XFcty3Vdb/Cjk3hJdH3cFOo+VEfmc4zII=
-github.com/the-dreaming/lucien v0.4.0 h1:JRR4Hl/nENVCiF/Akkc/u6gOS7mx8z8MEaeHuD4CyIk=
-github.com/the-dreaming/lucien v0.4.0/go.mod h1:94hd4P2TH7sZ1Y8rlQE2oS2RG1ZpmiOdCsV+wCGq0Ts=
+github.com/the-dreaming/lucien v0.4.1 h1:MFgiLLd2FqhQqFMBWdymSO4VHRlezj/JcjO6iqo96Pw=
+github.com/the-dreaming/lucien v0.4.1/go.mod h1:41RRFqH0Wz0xQlLDWqWoSbpSWsRkgnUiC+XY8BzE8sg=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
 go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
 go.opentelemetry.io/otel v1.47.0 h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM=
