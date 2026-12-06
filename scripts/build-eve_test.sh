@@ -12,8 +12,16 @@ unset EVE_LLAMA_FRESH
 
 cat > "$WORK/bin/go" <<'EOF'
 #!/usr/bin/env bash
-if [[ "$1" == list ]]; then
-  printf '%s/lucien\n' "$TEST_WORK"
+set -euo pipefail
+if [[ "$1" == mod && "$2" == download && "$3" == github.com/the-dreaming/lucien ]]; then
+  touch "$TEST_WORK/module-downloaded"
+elif [[ "$1" == list ]]; then
+  if [[ -f "$TEST_WORK/module-downloaded" && "${TEST_EMPTY_MODULE_DIR:-0}" != 1 ]]; then
+    printf '%s/lucien\n' "$TEST_WORK"
+  fi
+elif [[ "$1" != build ]]; then
+  printf 'Unexpected go command: %s\n' "$*" >&2
+  exit 1
 fi
 EOF
 cat > "$WORK/lucien/scripts/build-native.sh" <<'EOF'
@@ -43,8 +51,21 @@ EVE_LLAMA_FRESH=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&
 [[ "$(< "$EVE_LLAMA_BUILD_DIR/sentinel")" == preserve ]]
 [[ -f "$WORK/project/dist/eve-libs-b12910/libllama.test" ]]
 
+# A cold module cache must be populated before resolving Lucien's directory.
+rm -f "$WORK/module-downloaded"
 # A nonexistent checkout is delegated to Lucien for the pinned download.
 export EVE_LLAMA_BUILD_DIR="$WORK/new-checkout"
 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1
 [[ "$(< "$WORK/native-directory")" == "$EVE_LLAMA_BUILD_DIR" ]]
+[[ -f "$WORK/module-downloaded" ]]
+
+# An empty module directory fails clearly before invoking the native build.
+export EVE_LLAMA_BUILD_DIR="$WORK/empty-module-checkout"
+rm -f "$WORK/native-directory"
+if TEST_EMPTY_MODULE_DIR=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1; then
+  echo 'Expected empty module directory to fail' >&2
+  exit 1
+fi
+grep -q 'Cannot locate Lucien native build script' "$WORK/output"
+[[ ! -e "$WORK/native-directory" ]]
 printf 'Build checkout recovery tests passed.\n'

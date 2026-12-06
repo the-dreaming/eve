@@ -31,7 +31,12 @@ elif [[ -e "$BUILD_DIR" ]] && {
   fi
 fi
 
+(cd "$ROOT" && go mod download github.com/the-dreaming/lucien)
 LUCIEN_DIR="$(cd "$ROOT" && go list -m -f '{{.Dir}}' github.com/the-dreaming/lucien)"
+if [[ -z "$LUCIEN_DIR" || ! -f "$LUCIEN_DIR/scripts/build-native.sh" ]]; then
+  printf 'Cannot locate Lucien native build script in module directory: %s\n' "$LUCIEN_DIR" >&2
+  exit 1
+fi
 
 LUCIEN_LLAMA_BUILD_DIR="$BUILD_DIR" LUCIEN_PORTABLE="${EVE_PORTABLE:-0}" \
   bash "$LUCIEN_DIR/scripts/build-native.sh"
