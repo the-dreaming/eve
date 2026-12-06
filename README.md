@@ -34,7 +34,7 @@ After setup, running `eve` with no arguments shows the current installation stat
 
 ## Build from source
 
-Requirements: Go 1.26+, Git, CMake, a C/C++ compiler, and the runtime prerequisites above. Generation, embeddings, and adaptive resource control use [Lucien](https://github.com/the-dreaming/lucien) and its `llama.cpp` runtime. Unit tests need no native build: run `CGO_ENABLED=0 go test ./...`.
+Requirements: Go 1.26+, Git, CMake, a C/C++ compiler, and the runtime prerequisites above. Generation, embeddings, and adaptive resource control use [Lucien](https://github.com/the-dreaming/lucien) and its `llama.cpp` runtime. Run `CGO_ENABLED=0 go test ./...` for unit tests and the isolated CLI uninstall integration test. The latter builds a real executable and uses a temporary home and simulated service manager; it does not change your installation.
 
 ```sh
 ./scripts/build-eve.sh
@@ -43,12 +43,12 @@ Requirements: Go 1.26+, Git, CMake, a C/C++ compiler, and the runtime prerequisi
 
 The build script compiles the pinned llama.cpp shared libraries for the current operating system and architecture and embeds the Git version, commit, and build date. Set `EVE_LLAMA_BUILD_DIR` to reuse a checkout, `EVE_LLAMA_FRESH=1` to download and build a clean checkout without changing existing directories, `EVE_PORTABLE=1` to disable machine-specific CPU optimizations, and `BUILD_JOBS` to limit parallelism. Eve loads the bundled libraries next to the executable, unless `LUCIEN_LLAMA_LIB` specifies a compatible library directory. The developer install script replaces the executable atomically and reloads an existing user service; this matters on macOS, where overwriting a binary used by a LaunchAgent can make the kernel reject it with `OS_REASON_CODESIGNING`. Set `EVE_BIN_DIR` to choose a development install location. Windows native execution is not validated.
 
-To validate embeddings and structured generation with the real default models (the test may download missing models):
+To run integration tests with the real default models, including embeddings, structured generation, English/Portuguese knowledge extraction, rejection of greetings, multilingual semantic retrieval, and project isolation (missing models may be downloaded):
 
 ```sh
 LUCIEN_LLAMA_LIB="$PWD/dist/eve-libs-b12910" \
   EVE_TEST_MODEL_CACHE="/path/to/models" \
-  CGO_ENABLED=0 go test -v -timeout 10m -run TestLocalInferenceIntegration ./internal/model
+  CGO_ENABLED=0 go test -count=1 -v -timeout 30m -run Integration ./internal/model
 ```
 
 ## Publishing a release

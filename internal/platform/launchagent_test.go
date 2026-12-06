@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUninstallLaunchAgent(t *testing.T) {
@@ -25,10 +26,14 @@ func TestUninstallLaunchAgent(t *testing.T) {
 			{"bootout", "", nil},
 			{"print", "Could not find service com.eve.service", failure},
 		}, false},
+		{"delayed removal", []reply{
+			{"print", "running", nil}, {"bootout", "", nil},
+			{"print", "running", nil}, {"print", "Could not find service com.eve.service", failure},
+		}, false},
 		{"already stopped", []reply{{"print", "Could not find service com.eve.service", failure}}, false},
 		{"inspection failure", []reply{{"print", "Operation not permitted", failure}}, true},
 		{"stop failure", []reply{{"print", "running", nil}, {"bootout", "Operation not permitted", failure}}, true},
-		{"still registered", []reply{{"print", "running", nil}, {"bootout", "", nil}, {"print", "running", nil}}, true},
+		{"still registered", []reply{{"print", "running", nil}, {"bootout", "", nil}, {"print", "running", nil}, {"print", "running", nil}}, true},
 		{"verification failure", []reply{{"print", "running", nil}, {"bootout", "", nil}, {"print", "Operation not permitted", failure}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -38,7 +43,7 @@ func TestUninstallLaunchAgent(t *testing.T) {
 			}
 			calls := 0
 			target := "gui/501/com.eve.service"
-			err := uninstallLaunchAgent(path, target, func(arguments ...string) ([]byte, error) {
+			err := uninstallLaunchAgentWithRetry(path, target, func(arguments ...string) ([]byte, error) {
 				if calls >= len(tc.replies) {
 					t.Fatalf("unexpected command: %v", arguments)
 				}
@@ -48,7 +53,7 @@ func TestUninstallLaunchAgent(t *testing.T) {
 					t.Fatalf("unexpected command: %v", arguments)
 				}
 				return []byte(reply.output), reply.err
-			})
+			}, func(time.Duration) {}, 2)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("uninstall error = %v", err)
 			}
