@@ -6,11 +6,11 @@ import (
 )
 
 func TestCodexRepetitionsAcrossToolsAndUntrustedIDs(t *testing.T) {
-	data := `{"type":"event_msg","timestamp":"2024-01-01T00:00:00Z","payload":{"type":"agent_message","message":"continue","message_id":"same"}}
+	data := `{"type":"response_item","timestamp":"2024-01-01T00:00:00Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"continue"}],"id":"same"}}
 {"type":"response_item","timestamp":"2030-01-01T00:00:00Z","payload":{"type":"function_call","name":"tool"}}
-{"type":"response_item","timestamp":"2024-01-02T00:00:00Z","payload":{"type":"message","id":"same","role":"assistant","content":"continue"}}
-{"type":"event_msg","timestamp":"2024-01-03T00:00:00Z","payload":{"type":"agent_message","message":"continue","message_id":"same"}}
-{"type":"event_msg","timestamp":"2024-01-04T00:00:00Z","payload":{"type":"user_message","message":"continue","message_id":"same"}}`
+{"type":"response_item","timestamp":"2024-01-02T00:00:00Z","payload":{"type":"message","id":"same","role":"assistant","content":[{"type":"output_text","text":"continue"}]}}
+{"type":"response_item","timestamp":"2024-01-03T00:00:00Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"continue"}],"id":"same"}}
+{"type":"response_item","timestamp":"2024-01-04T00:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}],"id":"same"}}`
 	c, err := ParseTranscript([]byte(data), "codex", "s", "p", time.Time{})
 	if err != nil {
 		t.Fatal(err)

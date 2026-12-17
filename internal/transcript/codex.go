@@ -23,13 +23,6 @@ func codexMessage(record record) (string, any, error) {
 		default:
 			return "", nil, fmt.Errorf("invalid codex message role %q", role)
 		}
-	case "event_msg":
-		switch record.payload["type"] {
-		case "user_message":
-			return "user", record.payload["message"], nil
-		case "agent_message":
-			return "assistant", record.payload["message"], nil
-		}
 	}
 	return "", nil, nil
 }

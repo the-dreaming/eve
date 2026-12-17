@@ -20,7 +20,7 @@ func TestNormalizeProvidersAndRejectInvalid(t *testing.T) {
 	tests := []struct{ origin, data string }{
 		{"claude", `{"type":"user","timestamp":"2024-01-02T03:04:05Z","message":{"content":[{"type":"text","text":"hello"},{"type":"tool_result","content":"secret"}]}}
 {"type":"assistant","message":{"content":[{"type":"thinking","thinking":"secret"},{"type":"text","text":"answer"}]}}`},
-		{"codex", `{"type":"event_msg","timestamp":"2024-01-02T03:04:05Z","payload":{"type":"user_message","message":"hello"}}
+		{"codex", `{"type":"response_item","timestamp":"2024-01-02T03:04:05Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}
 {"type":"response_item","payload":{"type":"reasoning","content":"secret"}}
 {"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}`},
 	}
@@ -46,7 +46,7 @@ func TestNormalizeProvidersAndRejectInvalid(t *testing.T) {
 }
 
 func TestCodexRejectsMalformedMessageRolesAlongsideValidMessages(t *testing.T) {
-	valid := `{"type":"event_msg","payload":{"type":"user_message","message":"hello"}}` + "\n"
+	valid := `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}` + "\n"
 	for _, role := range []string{``, `,"role":null`, `,"role":42`, `,"role":"other"`} {
 		data := valid + `{"type":"response_item","payload":{"type":"message"` + role + `,"content":"text"}}`
 		if _, err := ParseTranscript([]byte(data), "codex", "s", "p", time.Time{}); err == nil {
@@ -62,8 +62,8 @@ func TestCodexRejectsMalformedMessageRolesAlongsideValidMessages(t *testing.T) {
 
 func TestCodexInjectedBlocksAreNotEvidence(t *testing.T) {
 	data := `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>secret env</environment_context>\n<user_instructions>secret instructions</user_instructions>\nReal question"}]}}
-{"type":"event_msg","payload":{"type":"user_message","message":"# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>secret rules</INSTRUCTIONS>"}}
-{"type":"event_msg","payload":{"type":"user_message","message":"<developer_instructions>secret developer</developer_instructions>"}}`
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>secret rules</INSTRUCTIONS>"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<developer_instructions>secret developer</developer_instructions>"}]}}`
 	c, err := ParseTranscript([]byte(data), "codex", "s", "p", time.Time{})
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestCaptureHonorsCancellation(t *testing.T) {
 
 func TestCaptureIsSnapshot(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "conversation.jsonl")
-	data := `{"type":"event_msg","payload":{"type":"user_message","message":"before"}}`
+	data := `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"before"}]}}`
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestLiteralTagsRemainEvidence(t *testing.T) {
 		} {
 			var row any
 			if origin == "codex" {
-				row = map[string]any{"type": "event_msg", "payload": map[string]any{"type": "user_message", "message": text}}
+				row = map[string]any{"type": "response_item", "payload": map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": text}}}}
 			} else {
 				row = map[string]any{"type": "user", "message": map[string]any{"content": text}}
 			}
@@ -217,7 +217,7 @@ func ReadTranscriptContext(ctx context.Context, path, origin, sessionID, project
 }
 
 func TestTranscriptChronologyUsesMessageTimestamp(t *testing.T) {
-	data := []byte("{\"type\":\"event_msg\",\"timestamp\":\"2026-01-02T12:00:00Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\",\"timestamp\":\"2026-01-03T12:00:00Z\"}}\n")
+	data := []byte("{\"type\":\"response_item\",\"timestamp\":\"2026-01-02T12:00:00Z\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hello\"}],\"timestamp\":\"2026-01-03T12:00:00Z\"}}\n")
 	captured, err := ParseTranscript(data, "codex", "s", "p", time.Unix(1, 0))
 	if err != nil {
 		t.Fatal(err)

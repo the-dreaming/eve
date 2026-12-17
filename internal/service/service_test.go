@@ -466,7 +466,7 @@ func writeCodexTranscriptAt(t *testing.T, path, timestamp string, messages ...st
 	t.Helper()
 	var lines []string
 	for _, message := range messages {
-		row := map[string]any{"type": "event_msg", "payload": map[string]any{"type": "user_message", "message": message}}
+		row := map[string]any{"type": "response_item", "payload": map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": message}}}}
 		if timestamp != "" {
 			row["timestamp"] = timestamp
 		}

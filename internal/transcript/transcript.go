@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log"
 	"time"
 
 	"eve/internal/conversation"
@@ -19,8 +20,9 @@ const maxTranscriptBytes = 128 << 20
 type LineDecoder func([]byte) (MessageRecord, error)
 
 type MessageRecord struct {
-	Message    conversation.Message
-	SourceTime time.Time
+	Message          conversation.Message
+	SourceTime       time.Time
+	legacyCodexEvent string
 }
 
 func ReadJSONLines(ctx context.Context, request CaptureRequest, decode LineDecoder) (conversation.Conversation, error) {
@@ -76,6 +78,7 @@ func parseTranscript(reader io.Reader, request CaptureRequest, fallback time.Tim
 	scanner.Buffer(make([]byte, 64*1024), maxTranscriptLineBytes)
 	snapshotBytes := 0
 	recognized := false
+	legacyEvents := make(map[string]bool)
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -85,14 +88,21 @@ func parseTranscript(reader io.Reader, request CaptureRequest, fallback time.Tim
 		if err != nil {
 			return conversation.Conversation{}, err
 		}
+		if kind := record.legacyCodexEvent; kind != "" && !legacyEvents[kind] {
+			legacyEvents[kind] = true
+			log.Printf("codex transcript: ignored legacy event_msg.%s (unsupported conversational format)", kind)
+		}
 		message := record.Message
 		if message.Role != "user" && message.Role != "assistant" {
 			continue
 		}
-		recognized = true
+		if request.Origin != "codex" {
+			recognized = true
+		}
 		if message.Text == "" {
 			continue
 		}
+		recognized = true
 		if record.SourceTime.After(c.SourceTime) {
 			c.SourceTime = record.SourceTime
 		}
@@ -106,6 +116,9 @@ func parseTranscript(reader io.Reader, request CaptureRequest, fallback time.Tim
 		return conversation.Conversation{}, err
 	}
 	if !recognized {
+		if len(legacyEvents) > 0 {
+			return conversation.Conversation{}, fmt.Errorf("unsupported codex transcript format: legacy event_msg messages without valid response_item messages")
+		}
 		return conversation.Conversation{}, fmt.Errorf("unrecognized %s transcript format", request.Origin)
 	}
 	c.ContentHash = hex.EncodeToString(hash.Sum(nil))
