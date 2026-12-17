@@ -60,6 +60,8 @@ type Supersession struct {
 }
 
 type SessionCommit struct {
+	CaptureOnly bool
+	ConversationID string
 	SessionID      string
 	TranscriptHash string
 	Source         Source
@@ -153,6 +155,7 @@ type Repository interface {
 	ProjectContext(context.Context, string, int) ([]Document, error)
 	UpdateEmbedding(context.Context, string, string, []float32) error
 	HasSession(context.Context, string, string) (bool, error)
+	HasConversationSource(context.Context, string, string) (bool, error)
 	CommitSession(context.Context, SessionCommit) error
 	HasSource(context.Context, string) (bool, error)
 	CommitSource(context.Context, SourceCommit) error

@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"eve/internal/conversation"
 	"eve/internal/digest"
 	"eve/internal/knowledge"
 	"eve/internal/model"
@@ -46,6 +47,17 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) (_ []
 	defer func() { wholeExtraction(err) }()
 	ctx = observability.WithSession(ctx, request.SessionID)
 	windows := extractor.extractionWindows(request)
+	var messageWindows []normalizedWindow
+	if isSession(request) && request.Messages != nil {
+		messageWindows = normalizedWindows(request.Messages, extractor.windowCharacters, extractor.overlapCharacters)
+		if messageWindows == nil {
+			return nil, fmt.Errorf("extraction window byte budget cannot fit a message rune and role")
+		}
+		windows = make([]string, len(messageWindows))
+		for i, window := range messageWindows {
+			windows[i] = (conversation.Conversation{Messages: window.messages}).Spine()
+		}
+	}
 	log.Printf("digest %s: stage=extraction windows=%d spine_bytes=%d", request.SessionID, len(windows), len(request.Spine))
 	responses := make([]string, 0, len(windows))
 	var references digest.EvidenceReferences
@@ -60,7 +72,11 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) (_ []
 		var windowReferences digest.EvidenceReferences
 		if references != nil {
 			var numbered string
-			numbered, windowReferences = digest.ReferenceWindow(window, index+1)
+			if messageWindows != nil {
+				numbered, windowReferences = digest.ReferenceMessagesWithOriginal(messageWindows[index].messages, messageWindows[index].positions, request.Messages, index+1)
+			} else {
+				numbered, windowReferences = digest.ReferenceWindow(window, index+1)
+			}
 			maps.Copy(references, windowReferences)
 			prompt = extractionGuidance + "\n\n" + digest.ReferencedPrompt(request.Project, numbered)
 			parse = windowReferences.Parse
@@ -138,6 +154,136 @@ func (extractor *Generative) Extract(ctx context.Context, request Request) (_ []
 		log.Printf("digest %s: discarded kind=%s position=%d reason=%s candidate=%s", request.SessionID, discard.Kind, discard.Position, discard.Reason, candidate)
 	}
 	return documents, nil
+}
+
+type normalizedWindow struct {
+	messages  []conversation.Message
+	positions []digest.EvidencePosition
+}
+
+type messageChunk struct {
+	message  conversation.Message
+	position digest.EvidencePosition
+}
+
+func normalizedWindows(messages []conversation.Message, maxBytes, overlap int) []normalizedWindow {
+	if maxBytes <= 0 {
+		maxBytes = defaultWindowBytes
+	}
+	if overlap < 0 {
+		overlap = 0
+	}
+	var chunks []messageChunk
+	for position, message := range messages {
+		text := message.Text
+		offset := 0
+		chunkLimit := maxBytes - len(message.Role) - 4
+		if chunkLimit <= 0 {
+			return nil
+		}
+		for len(text) > chunkLimit {
+			end := chunkLimit
+			for end > 0 && !utf8.RuneStart(text[end]) {
+				end--
+			}
+			if end == 0 {
+				return nil
+			}
+			part := message
+			part.Text = text[:end]
+			chunks = append(chunks, messageChunk{message: part, position: digest.EvidencePosition{Message: position, Offset: offset}})
+			start := end - min(overlap, end/2)
+			for start > 0 && !utf8.RuneStart(text[start]) {
+				start--
+			}
+			if start == 0 {
+				start = end
+			}
+			text = text[start:]
+			offset += start
+		}
+		message.Text = text
+		chunks = append(chunks, messageChunk{message: message, position: digest.EvidencePosition{Message: position, Offset: offset}})
+	}
+	if len(chunks) == 0 {
+		return []normalizedWindow{{}}
+	}
+	var windows []normalizedWindow
+	bridge := func(left, right messageChunk) {
+		if left.position.Message+1 != right.position.Message || right.position.Offset != 0 {
+			return
+		}
+		left.message = messages[left.position.Message]
+		budget := maxBytes - len(left.message.Role) - len(right.message.Role) - 8
+		if budget < 2*utf8.UTFMax {
+			return
+		}
+		rightSize := min(len(right.message.Text), budget/2)
+		for rightSize > 0 && rightSize < len(right.message.Text) && !utf8.RuneStart(right.message.Text[rightSize]) {
+			rightSize--
+		}
+		right.message.Text = right.message.Text[:rightSize]
+		leftBudget := budget - rightSize
+		text := left.message.Text
+		for start := 0; start < len(text) && rightSize > 0; {
+			end := min(len(text), start+leftBudget)
+			for end < len(text) && end > start && !utf8.RuneStart(text[end]) {
+				end--
+			}
+			if end == start {
+				break
+			}
+			part := left.message
+			part.Text = text[start:end]
+			position := left.position
+			position.Offset = start
+			windows = append(windows, normalizedWindow{messages: []conversation.Message{part, right.message}, positions: []digest.EvidencePosition{position, right.position}})
+			if end == len(text) {
+				break
+			}
+			next := start + max(1, (end-start)/2)
+			if len(text)-next < leftBudget {
+				next = max(start+1, len(text)-leftBudget)
+			}
+			for next < end && !utf8.RuneStart(text[next]) {
+				next++
+			}
+			start = next
+		}
+	}
+	for start := 0; start < len(chunks); {
+		end, size := start, 0
+		for end < len(chunks) {
+			n := len(chunks[end].message.Text) + len(chunks[end].message.Role) + 4
+			if end > start && size+n > maxBytes {
+				break
+			}
+			size += n
+			end++
+		}
+		var window normalizedWindow
+		for _, chunk := range chunks[start:end] {
+			window.messages = append(window.messages, chunk.message)
+			window.positions = append(window.positions, chunk.position)
+		}
+		windows = append(windows, window)
+		for i := start + 1; i < end; i++ {
+			if chunks[i-1].position.Offset > 0 {
+				bridge(chunks[i-1], chunks[i])
+			}
+		}
+		if end == len(chunks) {
+			break
+		}
+		bridge(chunks[end-1], chunks[end])
+		next, used := end, 0
+		for next > start+1 && (used < overlap || next == end) {
+			next--
+			used += len(chunks[next].message.Text) + 4
+		}
+		start = next
+	}
+	return windows
 }
 
 func (extractor *Generative) extractionWindows(request Request) []string {
@@ -224,7 +370,7 @@ func (extractor *Generative) consolidate(ctx context.Context, request Request, r
 func splitWindow(window string, transcript bool) []string {
 	var speaker string
 	if transcript {
-		for _, prefix := range []string{"USER: ", "CODEX: ", "CLAUDE: "} {
+		for _, prefix := range []string{"USER: ", "ASSISTANT: "} {
 			if strings.HasPrefix(window, prefix) {
 				speaker = prefix
 				break

@@ -16,6 +16,46 @@ func testSource(id, kind, key string) knowledge.Source {
 	return knowledge.Source{ID: id, Kind: kind, Key: key, Content: "source content " + id, ContentHash: "hash-" + id, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 }
 
+func TestConversationCommitAcceptsEditedSnapshots(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	makeCommit := func(id, content string) knowledge.SessionCommit {
+		source := testSource(id, "session", "conversation")
+		source.Content = content
+		return knowledge.SessionCommit{ConversationID: "conversation", SessionID: "session", TranscriptHash: id, Source: source,
+			Documents: []knowledge.Document{{Source: "transcripts", SourceID: id, Content: id, Scope: knowledge.ScopeGlobal}}}
+	}
+	for _, commit := range []knowledge.SessionCommit{makeCommit("old", "USER: old\n\nASSISTANT: answer"), makeCommit("edited", "USER: changed earlier message"), makeCommit("truncated", "USER: x")} {
+		if err := repo.CommitSession(ctx, commit); err != nil {
+			t.Fatal(err)
+		}
+		current, err := repo.HasConversationSource(ctx, "conversation", commit.Source.ID)
+		if err != nil || !current {
+			t.Fatalf("current source=%v err=%v", current, err)
+		}
+	}
+	current, err := repo.HasConversationSource(ctx, "conversation", "old")
+	if err != nil || current {
+		t.Fatalf("historical source reported current=%v err=%v", current, err)
+	}
+	docs, err := repo.Documents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := 0
+	for _, doc := range docs {
+		if doc.Status == knowledge.StatusActive {
+			active++
+			if doc.SourceID != "truncated" {
+				t.Fatalf("unexpected active document: %#v", doc)
+			}
+		}
+	}
+	if active != 1 {
+		t.Fatalf("documents=%#v", docs)
+	}
+}
+
 func TestProjectContextReturnsNewestActiveProjectRecordsWithinLimit(t *testing.T) {
 	repo := openTestRepository(t)
 	ctx := context.Background()

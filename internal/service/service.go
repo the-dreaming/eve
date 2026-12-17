@@ -22,13 +22,14 @@ import (
 	"unicode/utf8"
 
 	"eve/internal/api"
-	"eve/internal/digest"
+	"eve/internal/conversation"
 	"eve/internal/extraction"
 	"eve/internal/knowledge"
 	"eve/internal/model"
 	"eve/internal/observability"
 	"eve/internal/reconciliation"
 	"eve/internal/retrieval"
+	"eve/internal/transcript"
 )
 
 const (
@@ -40,17 +41,31 @@ const (
 )
 
 type Service struct {
-	repository  knowledge.Repository
-	embedder    model.Embedder
-	extractor   extraction.Extractor
-	retriever   retrieval.Retriever
-	reconciler  reconciliation.Reconciler
-	queue       chan api.HookPayload
-	digestLock  sync.Mutex
-	contextLock sync.Mutex
-	contextSeen map[string]map[string]bool
-	startedAt   time.Time
-	runtime     RuntimeInfo
+	repository     knowledge.Repository
+	embedder       model.Embedder
+	extractor      extraction.Extractor
+	retriever      retrieval.Retriever
+	reconciler     reconciliation.Reconciler
+	queue          chan conversation.Conversation
+	captureSlots   chan struct{}
+	captureLock    sync.Mutex
+	captures       map[string]*captureGate
+	readTranscript func(context.Context, string, string, string, string) (conversation.Conversation, error)
+	enqueueLock    sync.Mutex
+	digestLock     sync.Mutex
+	workerOnce     sync.Once
+	contextLock    sync.Mutex
+	contextSeen    map[string]map[string]bool
+	startedAt      time.Time
+	runtime        RuntimeInfo
+}
+
+type captureGate struct {
+	waiters []*captureWaiter
+}
+
+type captureWaiter struct {
+	ready chan struct{}
 }
 
 type RuntimeInfo struct {
@@ -80,15 +95,18 @@ func NewWithQueueCapacity(dependencies Dependencies, queueCapacity int) *Service
 		reconciler = reconciliation.None{}
 	}
 	return &Service{
-		repository:  dependencies.Repository,
-		embedder:    dependencies.Embedder,
-		extractor:   dependencies.Extractor,
-		retriever:   dependencies.Retriever,
-		reconciler:  reconciler,
-		queue:       make(chan api.HookPayload, queueCapacity),
-		contextSeen: make(map[string]map[string]bool),
-		startedAt:   time.Now(),
-		runtime:     dependencies.Runtime,
+		repository:     dependencies.Repository,
+		embedder:       dependencies.Embedder,
+		extractor:      dependencies.Extractor,
+		retriever:      dependencies.Retriever,
+		reconciler:     reconciler,
+		queue:          make(chan conversation.Conversation, queueCapacity),
+		captureSlots:   make(chan struct{}, 2),
+		captures:       make(map[string]*captureGate),
+		readTranscript: transcript.ReadTranscriptContext,
+		contextSeen:    make(map[string]map[string]bool),
+		startedAt:      time.Now(),
+		runtime:        dependencies.Runtime,
 	}
 }
 
@@ -124,7 +142,7 @@ func (service *Service) Routes(token string) http.Handler {
 }
 
 func (service *Service) StartWorker(ctx context.Context) {
-	go service.worker(ctx)
+	service.workerOnce.Do(func() { go service.worker(ctx) })
 }
 
 func authenticate(token string, next http.HandlerFunc) http.HandlerFunc {
@@ -138,49 +156,113 @@ func authenticate(token string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// ContextRequest identifies the caller and project without tying operations to a hook format.
+type ContextRequest struct {
+	SessionID, Source, Project, CWD, Prompt string
+}
+
+func contextRequest(payload api.HookPayload) ContextRequest {
+	return ContextRequest{SessionID: payload.SessionID, Source: payload.Source, Project: payload.Project, CWD: payload.CWD, Prompt: payload.Prompt}
+}
+
+type ContextEntry struct {
+	Document knowledge.Document
+	RenderRunes int
+}
+
+type BootstrapResult struct{ Entries []ContextEntry }
+type RecallResult struct{ Hits []knowledge.Hit }
+
+type RecallPolicy struct {
+	MinimumQueryBytes int
+	Timeout           time.Duration
+	Deduplicate       bool
+	Audit             bool
+}
+
+var HookRecallPolicy = RecallPolicy{MinimumQueryBytes: 12, Timeout: 2500 * time.Millisecond, Deduplicate: true, Audit: true}
+var CLIRecallPolicy = RecallPolicy{Timeout: 35 * time.Second}
+
+func formatEntries(entries []ContextEntry) string {
+	var text strings.Builder
+	for i, entry := range entries {
+		formatted := fmt.Sprintf("[%d] %s\n%s\n\n", i+1, entry.Document.Title, entry.Document.Content)
+		if entry.Partial {
+			formatted = truncateRunes(formatted, entry.RenderRunes)
+		}
+		text.WriteString(formatted)
+	}
+	return text.String()
+}
+
+func formatBootstrap(result BootstrapResult) string {
+	text := formatEntries(result.Entries)
+	if text != "" {
+		text += bootstrapContextFooter
+	}
+	return text
+}
+
+func formatRecall(result RecallResult, hook bool) string {
+	entries := make([]ContextEntry, 0, len(result.Hits))
+	for _, hit := range result.Hits {
+		entries = append(entries, ContextEntry{Document: hit.Doc})
+	}
+	text := formatEntries(entries)
+	if text != "" && hook {
+		text += "\n---\nKB RECALL: Retrieved from your local knowledge base. Use only when relevant."
+	}
+	return text
+}
+
 func (service *Service) handleBootstrap(writer http.ResponseWriter, request *http.Request) {
 	var payload api.HookPayload
 	if json.NewDecoder(io.LimitReader(request.Body, 2<<20)).Decode(&payload) != nil {
 		writeJSON(writer, api.RecallResponse{})
 		return
 	}
+	writeJSON(writer, api.RecallResponse{Context: formatBootstrap(service.Bootstrap(request.Context(), contextRequest(payload)))})
+}
+
+func (service *Service) Bootstrap(parent context.Context, payload ContextRequest) BootstrapResult {
 	service.clearSessionContext(payload.SessionID)
 	project := strings.TrimSpace(payload.Project)
 	if project == "" && strings.TrimSpace(payload.CWD) != "" {
 		project = projectName(payload.CWD)
 	}
 	if project == "" || project == "unknown" {
-		writeJSON(writer, api.RecallResponse{})
-		return
+		return BootstrapResult{}
 	}
-	ctx, cancel := context.WithTimeout(request.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	documents, err := service.repository.ProjectContext(ctx, project, maximumBootstrapRecords)
 	if err != nil {
 		log.Printf("project bootstrap %s: %v", project, err)
-		writeJSON(writer, api.RecallResponse{})
-		return
+		return BootstrapResult{}
 	}
-	var contextText strings.Builder
+	var result BootstrapResult
 	injectedKeys := make([]string, 0, len(documents))
+	remaining := maximumBootstrapContentLength - utf8.RuneCountInString(bootstrapContextFooter)
 	for index, document := range documents {
 		entry := fmt.Sprintf("[%d] %s\n%s\n\n", index+1, document.Title, document.Content)
-		remaining := maximumBootstrapContentLength - len(bootstrapContextFooter) - utf8.RuneCountInString(contextText.String())
 		if remaining <= 0 {
 			break
 		}
-		if utf8.RuneCountInString(entry) > remaining {
-			contextText.WriteString(truncateRunes(entry, remaining))
+		length := utf8.RuneCountInString(entry)
+		if length > remaining {
+			bounded := document
+			prefixLength := utf8.RuneCountInString(fmt.Sprintf("[%d] ", index+1))
+			bounded.Title = truncateRunes(document.Title, max(0, remaining-prefixLength))
+			bounded.Content = truncateRunes(document.Content, max(0, remaining-prefixLength-utf8.RuneCountInString(bounded.Title)-1))
+			result.Entries = append(result.Entries, ContextEntry{Document: bounded, Partial: true, RenderRunes: remaining})
 			break
 		}
-		contextText.WriteString(entry)
+		result.Entries = append(result.Entries, ContextEntry{Document: document})
+		remaining -= length
 		injectedKeys = append(injectedKeys, contextKey(document))
 	}
-	if contextText.Len() > 0 {
-		contextText.WriteString(bootstrapContextFooter)
-	}
 	service.replaceSessionContext(payload.SessionID, injectedKeys)
-	writeJSON(writer, api.RecallResponse{Context: contextText.String()})
+	return result
 }
 
 func (service *Service) handleContextReset(writer http.ResponseWriter, request *http.Request) {
@@ -189,9 +271,11 @@ func (service *Service) handleContextReset(writer http.ResponseWriter, request *
 		http.Error(writer, "invalid payload", http.StatusBadRequest)
 		return
 	}
-	service.clearSessionContext(payload.SessionID)
+	service.ResetContext(payload.SessionID)
 	writeJSON(writer, map[string]bool{"reset": true})
 }
+
+func (service *Service) ResetContext(sessionID string) { service.clearSessionContext(sessionID) }
 
 func contextKey(document knowledge.Document) string {
 	return document.Source + "\x00" + document.SourceID
@@ -254,25 +338,32 @@ func (service *Service) handleRecall(writer http.ResponseWriter, request *http.R
 		writeJSON(writer, map[string]string{})
 		return
 	}
-	query := strings.TrimSpace(payload.Prompt)
-	if len(query) < 12 && payload.Source != "cli" {
+	policy := HookRecallPolicy
+	if payload.Source == "cli" {
+		policy = CLIRecallPolicy
+	}
+	result, ok := service.Recall(request.Context(), contextRequest(payload), policy)
+	if !ok {
 		writeJSON(writer, map[string]string{})
 		return
 	}
-	query = truncate(query, 1600)
-	timeout := 35 * time.Second
-	if payload.Source != "cli" {
-		timeout = 2500 * time.Millisecond
+	writeJSON(writer, api.RecallResponse{Context: formatRecall(result, payload.Source != "cli")})
+}
+
+func (service *Service) Recall(parent context.Context, payload ContextRequest, policy RecallPolicy) (RecallResult, bool) {
+	query := strings.TrimSpace(payload.Prompt)
+	if len(query) < policy.MinimumQueryBytes {
+		return RecallResult{}, false
 	}
-	ctx, cancel := context.WithTimeout(request.Context(), timeout)
+	query = truncate(query, 1600)
+	ctx, cancel := context.WithTimeout(parent, policy.Timeout)
 	defer cancel()
 	embeddingStarted := time.Now()
 	queryVector, err := service.embedder.EmbedQuery(ctx, query)
 	embeddingElapsed := time.Since(embeddingStarted).Round(time.Millisecond)
 	if err != nil {
 		log.Printf("recall embedding: duration=%s error=%v", embeddingElapsed, err)
-		writeJSON(writer, map[string]string{})
-		return
+		return RecallResult{}, false
 	}
 	project := strings.TrimSpace(payload.Project)
 	if project == "" {
@@ -282,19 +373,14 @@ func (service *Service) handleRecall(writer http.ResponseWriter, request *http.R
 	explanation, err := service.retriever.Explain(ctx, retrieval.Query{Text: query, Vector: queryVector, Limit: 4, Project: project})
 	if err != nil {
 		log.Printf("recall search: embedding=%s search=%s error=%v", embeddingElapsed, time.Since(searchStarted).Round(time.Millisecond), err)
-		writeJSON(writer, map[string]string{})
-		return
+		return RecallResult{}, false
 	}
 	hits := explanation.Selected
 	suppressed := make(map[string]bool)
-	if payload.Source != "cli" && strings.TrimSpace(payload.SessionID) != "" {
+	if policy.Deduplicate && strings.TrimSpace(payload.SessionID) != "" {
 		hits, suppressed = service.claimRecallHits(payload.SessionID, hits)
 	}
-	var contextText strings.Builder
-	for index, hit := range hits {
-		fmt.Fprintf(&contextText, "[%d] %s\n%s\n\n", index+1, hit.Doc.Title, hit.Doc.Content)
-	}
-	if payload.Source != "cli" && strings.TrimSpace(payload.SessionID) != "" {
+	if policy.Audit && strings.TrimSpace(payload.SessionID) != "" {
 		now := time.Now().UTC()
 		event := knowledge.RecallEvent{
 			ID:            SHA256Hex([]byte(payload.SessionID + "\x00" + query + "\x00" + now.Format(time.RFC3339Nano))),
@@ -337,10 +423,7 @@ func (service *Service) handleRecall(writer http.ResponseWriter, request *http.R
 			log.Printf("recall audit session=%s: %v", payload.SessionID, err)
 		}
 	}
-	if contextText.Len() > 0 && payload.Source != "cli" {
-		contextText.WriteString("\n---\nKB RECALL: Retrieved from your local knowledge base. Use only when relevant.")
-	}
-	writeJSON(writer, api.RecallResponse{Context: contextText.String()})
+	return RecallResult{Hits: hits}, true
 }
 
 func (service *Service) handleSessions(writer http.ResponseWriter, request *http.Request) {
@@ -429,12 +512,124 @@ func (service *Service) handleDigest(writer http.ResponseWriter, request *http.R
 		http.Error(writer, "invalid payload", http.StatusBadRequest)
 		return
 	}
-	service.clearSessionContext(payload.SessionID)
+	release, err := service.lockCapture(request.Context(), payload.Source+"\x00"+payload.SessionID)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusRequestTimeout)
+		return
+	}
+	defer release()
 	select {
-	case service.queue <- payload:
-		writeJSON(writer, map[string]bool{"queued": true})
+	case service.captureSlots <- struct{}{}:
+		defer func() { <-service.captureSlots }()
 	default:
-		http.Error(writer, "digest queue full", http.StatusServiceUnavailable)
+		log.Printf("digest capture session=%s: capture capacity exhausted", payload.SessionID)
+		http.Error(writer, "digest capture capacity exhausted", http.StatusServiceUnavailable)
+		return
+	}
+	captured, err := service.readTranscript(request.Context(), payload.Transcript, payload.Source, payload.SessionID, projectName(payload.CWD))
+	if err != nil {
+		log.Printf("digest capture session=%s source=%s: %v", payload.SessionID, payload.Source, err)
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := request.Context().Err(); err != nil {
+		http.Error(writer, err.Error(), http.StatusRequestTimeout)
+		return
+	}
+	service.clearSessionContext(payload.SessionID)
+	if err := service.EnqueueConversation(captured); err != nil {
+		log.Printf("digest enqueue session=%s source=%s: %v", payload.SessionID, payload.Source, err)
+		http.Error(writer, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(writer, map[string]bool{"queued": true})
+}
+
+// lockCapture orders capture and enqueue by arrival at the per-session gate.
+func (service *Service) lockCapture(ctx context.Context, key string) (func(), error) {
+	service.captureLock.Lock()
+	gate := service.captures[key]
+	if gate == nil {
+		gate = &captureGate{}
+		service.captures[key] = gate
+	}
+	waiter := &captureWaiter{ready: make(chan struct{})}
+	gate.waiters = append(gate.waiters, waiter)
+	if len(gate.waiters) == 1 {
+		close(waiter.ready)
+	}
+	service.captureLock.Unlock()
+
+	release := func() {
+		service.captureLock.Lock()
+		defer service.captureLock.Unlock()
+		for i, queued := range gate.waiters {
+			if queued == waiter {
+				gate.waiters = append(gate.waiters[:i], gate.waiters[i+1:]...)
+				if len(gate.waiters) == 0 {
+					delete(service.captures, key)
+				} else if i == 0 {
+					close(gate.waiters[0].ready)
+				}
+				return
+			}
+		}
+	}
+	select {
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	case <-waiter.ready:
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	}
+}
+
+// EnqueueConversation takes ownership of a snapshot, not the caller's message slice.
+// Callers must serialize capture and enqueue snapshots for each conversation in intended version order; SourceTime is not a version.
+func (service *Service) EnqueueConversation(captured conversation.Conversation) error {
+	service.enqueueLock.Lock()
+	defer service.enqueueLock.Unlock()
+	if cap(service.queue) > 0 && len(service.queue) == cap(service.queue) {
+		return errors.New("digest queue full")
+	}
+	if captured.ID == "" || captured.SessionID == "" || captured.Origin == "" || captured.ContentHash == "" {
+		return errors.New("conversation identity, origin and content hash are required")
+	}
+	if captured.SourceTime.IsZero() {
+		return errors.New("conversation source time is required")
+	}
+	size := len(captured.ID) + len(captured.SessionID) + len(captured.Origin) + len(captured.Project) + len(captured.ContentHash)
+	if size > conversation.MaxSnapshotBytes {
+		return errors.New("conversation snapshot exceeds size limit")
+	}
+	for _, message := range captured.Messages {
+		size += len(message.Role) + len(message.Text) + 64
+		if size > conversation.MaxSnapshotBytes {
+			return errors.New("conversation snapshot exceeds size limit")
+		}
+		if message.Role != "user" && message.Role != "assistant" {
+			return errors.New("invalid conversation role")
+		}
+	}
+	captured.ID = strings.Clone(captured.ID)
+	captured.SessionID = strings.Clone(captured.SessionID)
+	captured.Origin = strings.Clone(captured.Origin)
+	captured.Project = strings.Clone(captured.Project)
+	captured.ContentHash = strings.Clone(captured.ContentHash)
+	captured.Messages = append([]conversation.Message(nil), captured.Messages...)
+	for i := range captured.Messages {
+		captured.Messages[i].Role = strings.Clone(captured.Messages[i].Role)
+		captured.Messages[i].Text = strings.Clone(captured.Messages[i].Text)
+	}
+	select {
+	case service.queue <- captured:
+		return nil
+	default:
+		return errors.New("digest queue full")
 	}
 }
 
@@ -472,10 +667,7 @@ func (service *Service) IngestPath(ctx context.Context, request api.IngestPayloa
 	if err != nil {
 		return 0, err
 	}
-	provider, err := service.resolveProvider(request.Provider)
-	if err != nil {
-		return 0, err
-	}
+	provider := "cli"
 	storedCount := 0
 	err = filepath.WalkDir(absoluteRoot, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -525,10 +717,7 @@ func (service *Service) IngestText(ctx context.Context, request api.IngestPayloa
 	if title == "" {
 		title = manualMemoryTitle(text)
 	}
-	provider, err := service.resolveProvider(request.Provider)
-	if err != nil {
-		return 0, err
-	}
+	provider := "cli"
 	key := title
 	if strings.TrimSpace(request.Title) == "" {
 		key = SHA256Hex([]byte(text))
@@ -559,21 +748,6 @@ func newKnowledgeSource(kind, key, provider, project, title, content string, cre
 		ContentHash: contentHash,
 		CreatedAt:   createdAt.UTC().Format(time.RFC3339Nano),
 	}
-}
-
-type providerResolver interface {
-	ResolveProvider(string) (string, error)
-}
-
-func (service *Service) resolveProvider(requested string) (string, error) {
-	requested = strings.ToLower(strings.TrimSpace(requested))
-	if resolver, ok := service.extractor.(providerResolver); ok {
-		return resolver.ResolveProvider(requested)
-	}
-	if requested == "" {
-		return "codex", nil
-	}
-	return requested, nil
 }
 
 func (service *Service) processSource(ctx context.Context, source knowledge.Source) (int, error) {
@@ -663,13 +837,13 @@ func (service *Service) worker(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case payload := <-service.queue:
+		case captured := <-service.queue:
 			started := time.Now()
-			log.Printf("digest %s: processing transcript source=%s", payload.SessionID, payload.Source)
-			if err := service.Digest(ctx, payload); err != nil {
-				log.Printf("digest %s: %v", payload.SessionID, err)
+			log.Printf("digest %s: processing transcript source=%s", captured.SessionID, captured.Origin)
+			if err := service.Digest(ctx, captured); err != nil {
+				log.Printf("digest %s: %v", captured.SessionID, err)
 			} else {
-				log.Printf("digest %s: completed in %s", payload.SessionID, time.Since(started).Round(time.Second))
+				log.Printf("digest %s: completed in %s", captured.SessionID, time.Since(started).Round(time.Second))
 			}
 		}
 	}
@@ -726,50 +900,30 @@ func RefreshEmbeddings(ctx context.Context, repository embeddingRepository, embe
 	return repository.SetEmbeddingModel(ctx, embeddingVersion)
 }
 
-func (service *Service) Digest(ctx context.Context, payload api.HookPayload) (err error) {
-	if payload.Transcript == "" {
-		return errors.New("transcript path missing")
-	}
-	readTranscript := observability.Stage(payload.SessionID, "read_transcript")
-	transcript, err := os.ReadFile(payload.Transcript)
-	readTranscript(err)
-	if err != nil {
-		return err
-	}
-	transcriptHash := SHA256Hex(transcript)
-	info, err := os.Stat(payload.Transcript)
-	if err != nil {
-		return err
-	}
-	sessionTimestamp := digest.TranscriptTimestamp(transcript, info.ModTime())
+func (service *Service) Digest(ctx context.Context, captured conversation.Conversation) (err error) {
+	transcriptHash := captured.ContentHash
+	sessionTimestamp := captured.SourceTime
 	service.digestLock.Lock()
 	defer service.digestLock.Unlock()
-	sessionID := payload.SessionID
-	if sessionID == "" {
-		sessionID = transcriptHash
-	}
-	alreadyDigested, err := service.repository.HasSession(ctx, sessionID, transcriptHash)
+	sessionID := captured.SessionID
+	project := captured.Project
+	source := newKnowledgeSource("session", captured.ID, captured.Origin, project, "Session "+sessionID, captured.CanonicalContent(), sessionTimestamp)
+	alreadyDigested, err := service.repository.HasConversationSource(ctx, captured.ID, source.ID)
 	if err != nil {
 		return err
 	}
 	if alreadyDigested {
-		log.Printf("digest %s: skipped unchanged transcript source=%s", sessionID, payload.Source)
-		return nil
+		log.Printf("digest %s: skipped unchanged conversation source=%s", sessionID, captured.Origin)
+		return service.repository.CommitSession(ctx, knowledge.SessionCommit{CaptureOnly: true, ConversationID: captured.ID, SessionID: sessionID, TranscriptHash: transcriptHash, Source: source})
 	}
-	log.Printf("digest %s: stage=transcript event=loaded transcript_bytes=%d", sessionID, len(transcript))
-	prepareTranscript := observability.Stage(sessionID, "prepare_transcript")
-	spine := digest.TranscriptSpine(transcript)
-	prepareTranscript(nil)
-	log.Printf("digest %s: stage=transcript event=prepared spine_bytes=%d", sessionID, len(spine))
+	spine := captured.Spine()
 	ctx = observability.WithSession(ctx, sessionID)
-	project := projectName(payload.CWD)
-	source := newKnowledgeSource("session", sessionID, payload.Source, project, "Session "+sessionID, spine, sessionTimestamp)
 	if len(spine) < minimumSpineCharacters {
 		log.Printf("digest %s: skipped extraction spine_characters=%d minimum=%d stored=0", sessionID, len(spine), minimumSpineCharacters)
-		return service.repository.CommitSession(ctx, knowledge.SessionCommit{SessionID: sessionID, TranscriptHash: transcriptHash, Source: source})
+		return service.repository.CommitSession(ctx, knowledge.SessionCommit{ConversationID: captured.ID, SessionID: sessionID, TranscriptHash: transcriptHash, Source: source})
 	}
 	extract := observability.Stage(sessionID, "extraction")
-	documents, err := service.extractor.Extract(ctx, extraction.Request{SessionID: sessionID, Provider: payload.Source, Project: project, Spine: spine, DatabasePath: service.runtime.DatabasePath, ServiceLogPath: service.runtime.ServiceLogPath})
+	documents, err := service.extractor.Extract(ctx, extraction.Request{SessionID: sessionID, Provider: captured.Origin, Project: project, Spine: spine, Messages: captured.Messages, DatabasePath: service.runtime.DatabasePath, ServiceLogPath: service.runtime.ServiceLogPath})
 	extract(err)
 	if err != nil {
 		return err
@@ -795,6 +949,8 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) (er
 	deduplication(nil)
 	for index := range documents {
 		documents[index].Metadata["transcript_hash"] = transcriptHash
+		documents[index].Metadata["session_id"] = sessionID
+		documents[index].Metadata["conversation_id"] = captured.ID
 	}
 	stored, err := service.repository.Documents(ctx)
 	if err != nil {
@@ -804,7 +960,7 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) (er
 	log.Printf("digest %s: stage=reconciliation event=start records=%d candidates=%d", sessionID, len(documents), len(candidates))
 	reconcileStage := observability.Stage(sessionID, "reconciliation")
 	reconciliationStarted := time.Now()
-	actions, err := service.reconciler.Reconcile(observability.WithStage(ctx, "reconciliation"), reconciliation.Request{SessionID: sessionID, Provider: payload.Source, Project: project, New: documents, Existing: candidates, AllowedPairs: allowedPairs})
+	actions, err := service.reconciler.Reconcile(observability.WithStage(ctx, "reconciliation"), reconciliation.Request{SessionID: sessionID, Provider: captured.Origin, Project: project, New: documents, Existing: candidates, AllowedPairs: allowedPairs})
 	if err != nil {
 		reconcileStage(err)
 		return err
@@ -814,7 +970,7 @@ func (service *Service) Digest(ctx context.Context, payload api.HookPayload) (er
 	supersessions := resolveSupersessions(actions, documents, candidates)
 	log.Printf("digest %s: stage=commit event=start records=%d", sessionID, len(documents))
 	commit := observability.Stage(sessionID, "commit")
-	if err := service.repository.CommitSession(ctx, knowledge.SessionCommit{SessionID: sessionID, TranscriptHash: transcriptHash, Source: source, Documents: documents, Supersessions: supersessions}); err != nil {
+	if err := service.repository.CommitSession(ctx, knowledge.SessionCommit{ConversationID: captured.ID, SessionID: sessionID, TranscriptHash: transcriptHash, Source: source, Documents: documents, Supersessions: supersessions}); err != nil {
 		commit(err)
 		return err
 	}
@@ -938,10 +1094,11 @@ func sameSourceLineage(document knowledge.Document, source knowledge.Source) boo
 	key := metadataString(document.Metadata, "source_key")
 	if key == "" {
 		sessionID := metadataString(document.Metadata, "session_id")
-		if source.Kind == "session" && sessionID == source.Key {
-			return true
-		}
 		key = sessionID
+	}
+	if source.Kind == "session" {
+		provider := metadataString(document.Metadata, "agent_source")
+		return provider == source.Provider && (key == source.Key || key == strings.TrimPrefix(source.Title, "Session "))
 	}
 	return key == source.Key && metadataString(document.Metadata, "origin_project") == source.Project
 }

@@ -15,6 +15,10 @@ CREATE TABLE IF NOT EXISTS knowledge_sources (
  UNIQUE(kind,source_key,content_hash,provider,project));
 CREATE TABLE IF NOT EXISTS digested_sessions (
  session_id TEXT PRIMARY KEY, transcript_hash TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS digested_conversations (
+ conversation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, transcript_hash TEXT NOT NULL,
+ source_id TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS conversations_session ON digested_conversations(session_id);
 CREATE TABLE IF NOT EXISTS recall_events (
  id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', source TEXT NOT NULL,
  project TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL, created_at TEXT NOT NULL,

@@ -85,7 +85,7 @@ func TestMergeHookFilePreservesUnrelatedHooksAndIsIdempotent(t *testing.T) {
 	}
 
 	digestCommands := hookCommands(t, root, "SessionEnd")
-	if len(digestCommands) != 1 || digestCommands[0]["command"] != `"/Applications/Eve Tools/eve" hook digest codex` || digestCommands[0]["timeout"] != float64(2) {
+	if len(digestCommands) != 1 || digestCommands[0]["command"] != `"/Applications/Eve Tools/eve" hook digest codex` || digestCommands[0]["timeout"] != float64(12) {
 		t.Fatalf("unexpected digest hook: %#v", digestCommands)
 	}
 	if len(hookCommands(t, root, "PostToolUse")) != 1 {

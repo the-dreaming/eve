@@ -5,14 +5,27 @@ import (
 	"sort"
 	"strings"
 
+	"eve/internal/conversation"
 	"eve/internal/knowledge"
 )
 
 type EvidenceReferences map[string]messageEvidence
 
+type EvidencePosition struct {
+	Message int
+	Offset  int
+}
+
+func (p EvidencePosition) follows(other EvidencePosition) bool {
+	return p.Message > other.Message || (p.Message == other.Message && p.Offset > other.Offset)
+}
+
 type messageEvidence struct {
-	role string
-	text string
+	role     string
+	text     string
+	position EvidencePosition
+	original string
+	partial  bool
 }
 
 func ReferenceWindow(spine string, window int) (string, EvidenceReferences) {
@@ -22,10 +35,45 @@ func ReferenceWindow(spine string, window int) (string, EvidenceReferences) {
 	for position, message := range messages {
 		role, content, _ := strings.Cut(message, ": ")
 		id := fmt.Sprintf("W%dM%d", window, position+1)
-		references[id] = messageEvidence{role: role, text: content}
+		references[id] = messageEvidence{role: role, text: content, position: EvidencePosition{Message: position}}
 		fmt.Fprintf(&numbered, "[%s] %s\n\n", id, message)
 	}
 	return numbered.String(), references
+}
+
+// ReferenceMessages assigns roles directly from the normalized snapshot.
+func ReferenceMessages(messages []conversation.Message, window int) (string, EvidenceReferences) {
+	positions := make([]EvidencePosition, len(messages))
+	for i := range positions {
+		positions[i] = EvidencePosition{Message: i}
+	}
+	return ReferenceMessagesAt(messages, positions, window)
+}
+
+// ReferenceMessagesAt associates window references with original conversation positions.
+func ReferenceMessagesAt(messages []conversation.Message, positions []EvidencePosition, window int) (string, EvidenceReferences) {
+	references := make(EvidenceReferences, len(messages))
+	var numbered strings.Builder
+	for position, message := range messages {
+		role := strings.ToUpper(message.Role)
+		id := fmt.Sprintf("W%dM%d", window, position+1)
+		references[id] = messageEvidence{role: role, text: message.Text, position: positions[position]}
+		fmt.Fprintf(&numbered, "[%s] %s: %s\n\n", id, role, message.Text)
+	}
+	return numbered.String(), references
+}
+
+func ReferenceMessagesWithOriginal(messages []conversation.Message, positions []EvidencePosition, original []conversation.Message, window int) (string, EvidenceReferences) {
+	numbered, references := ReferenceMessagesAt(messages, positions, window)
+	for i, message := range messages {
+		id := fmt.Sprintf("W%dM%d", window, i+1)
+		ref := references[id]
+		full := original[positions[i].Message].Text
+		ref.original = full
+		ref.partial = positions[i].Offset != 0 || len(message.Text) != len(full)
+		references[id] = ref
+	}
+	return numbered, references
 }
 
 func ReferencedPrompt(project, numberedWindow string) string {
@@ -68,7 +116,11 @@ func (references EvidenceReferences) Resolve(value string) (string, bool) {
 			return "", false
 		}
 		if !seen[id] {
-			texts = append(texts, message.text)
+			text := message.text
+			if message.partial && message.original != "" {
+				text = message.original
+			}
+			texts = append(texts, text)
 			seen[id] = true
 		}
 	}
@@ -83,47 +135,61 @@ func (references EvidenceReferences) validateAcceptance(evidence, acceptance, ac
 		}
 		return false, "implicit_acceptance_not_from_later_user"
 	}
-	latestClaim := -1
+	latestClaim, claimWindow := -1, -1
 	for _, part := range strings.Split(evidence, ",") {
-		claim, found := references[strings.TrimSpace(part)]
+		id := strings.TrimSpace(part)
+		claim, found := references[id]
 		if !found || claim.text == "" {
 			return false, "evidence_not_in_transcript"
 		}
 		if explicit && claim.role != "USER" {
 			return false, "evidence_not_from_user"
 		}
-		if !explicit && claim.role == "USER" {
+		if !explicit && (claim.role == "USER" || claim.partial) {
 			return false, "implicit_claim_not_from_assistant"
 		}
-		latestClaim = max(latestClaim, strings.LastIndex(spine, claim.role+": "+claim.text))
+		var window, position int
+		if n, _ := fmt.Sscanf(id, "W%dM%d", &window, &position); n != 2 || (claimWindow != -1 && claimWindow != window) {
+			return false, "implicit_acceptance_not_from_later_user"
+		}
+		claimWindow = window
+		latestClaim = max(latestClaim, position)
 	}
 	if explicit {
 		return true, ""
 	}
 	for _, part := range strings.Split(acceptanceEvidence, ",") {
-		confirmation, found := references[strings.TrimSpace(part)]
-		first := strings.Index(spine, confirmation.role+": "+confirmation.text)
-		if !found || confirmation.role != "USER" || latestClaim < 0 || first <= latestClaim {
+		id := strings.TrimSpace(part)
+		confirmation, found := references[id]
+		var window, position int
+		n, _ := fmt.Sscanf(id, "W%dM%d", &window, &position)
+		if !found || confirmation.partial || confirmation.role != "USER" || n != 2 || window != claimWindow || latestClaim < 0 || position <= latestClaim {
 			return false, "implicit_acceptance_not_from_later_user"
 		}
 	}
 	return true, ""
 }
 
-// For repeated text, the first target occurrence must follow the last occurrence of each cited message.
-func (references EvidenceReferences) MessageFollowsAllEvidence(spine, evidenceIDs, messageID string) bool {
+// MessageFollowsAllEvidence compares original message positions, not text occurrences.
+func (references EvidenceReferences) MessageFollowsAllEvidence(_ string, evidenceIDs, messageID string) bool {
 	message, found := references[messageID]
 	if !found || message.text == "" {
 		return false
 	}
-	messageStart := strings.Index(spine, message.text)
 	for _, evidenceID := range strings.Split(evidenceIDs, ",") {
 		citedMessage, found := references[strings.TrimSpace(evidenceID)]
 		if !found || citedMessage.text == "" {
 			return false
 		}
-		lastEvidenceStart := strings.LastIndex(spine, citedMessage.text)
-		if lastEvidenceStart < 0 || messageStart < lastEvidenceStart+len(citedMessage.text) {
+		if message.position.Message == citedMessage.position.Message {
+			// Resolve represents the entire original message for partial citations.
+			if citedMessage.partial && citedMessage.original != "" {
+				return false
+			}
+			if message.position.Offset < citedMessage.position.Offset+len(citedMessage.text) {
+				return false
+			}
+		} else if !message.position.follows(citedMessage.position) {
 			return false
 		}
 	}
@@ -139,7 +205,7 @@ func (references EvidenceReferences) LaterPassages(spine, evidence, claim string
 		if !references.MessageFollowsAllEvidence(spine, evidence, id) {
 			continue
 		}
-		best := EvidencePassage{ID: id, offset: strings.Index(spine, message.text)}
+		best := EvidencePassage{ID: id, position: message.position}
 		for _, line := range strings.Split(message.text, "\n") {
 			line = strings.TrimSpace(line)
 			score := 0
@@ -161,8 +227,8 @@ func (references EvidenceReferences) LaterPassages(spine, evidence, claim string
 		if ranked[i].score != ranked[j].score {
 			return ranked[i].score > ranked[j].score
 		}
-		if ranked[i].offset != ranked[j].offset {
-			return ranked[i].offset > ranked[j].offset
+		if ranked[i].position != ranked[j].position {
+			return ranked[i].position.follows(ranked[j].position)
 		}
 		return ranked[i].ID < ranked[j].ID
 	})
@@ -177,15 +243,15 @@ func (references EvidenceReferences) LaterPassages(spine, evidence, claim string
 			}
 		}
 	}
-	sort.SliceStable(selected, func(i, j int) bool { return selected[i].offset > selected[j].offset })
+	sort.SliceStable(selected, func(i, j int) bool { return selected[i].position.follows(selected[j].position) })
 	return selected
 }
 
 type EvidencePassage struct {
-	ID     string
-	Text   string
-	score  int
-	offset int
+	ID       string
+	Text     string
+	score    int
+	position EvidencePosition
 }
 
 // LaterFactMatch returns only evidence that follows all support for the earlier claim.
@@ -220,7 +286,7 @@ func (references EvidenceReferences) NearbyUserMessages(evidence string) map[str
 		}
 		for offset := -2; offset <= 2; offset++ {
 			nearby := fmt.Sprintf("W%dM%d", window, position+offset)
-			if message := references[nearby]; message.role == "USER" && references.DecisionNonAcceptanceReason(nearby) == "" {
+			if message := references[nearby]; message.role == "USER" && !message.partial && references.DecisionNonAcceptanceReason(nearby) == "" {
 				result[nearby] = message.text
 			}
 		}
@@ -229,8 +295,16 @@ func (references EvidenceReferences) NearbyUserMessages(evidence string) map[str
 }
 
 func (references EvidenceReferences) PrecedingProposal(userID string) string {
+	return references.precedingProposal(userID, false)
+}
+
+func (references EvidenceReferences) PartialPrecedingProposal(userID string) string {
+	return references.precedingProposal(userID, true)
+}
+
+func (references EvidenceReferences) precedingProposal(userID string, allowPartial bool) string {
 	userID = strings.TrimSpace(userID)
-	if references[userID].role != "USER" {
+	if references[userID].role != "USER" || references[userID].partial {
 		return ""
 	}
 	var window, position int
@@ -239,8 +313,13 @@ func (references EvidenceReferences) PrecedingProposal(userID string) string {
 	}
 	id := fmt.Sprintf("W%dM%d", window, position-1)
 	message := references[id]
-	if message.role == "" || message.role == "USER" || message.text == "" ||
-		(references.IsShortAcceptance(userID) && asksForChoice(message.text)) {
+	proposal := message.text
+	if message.original != "" {
+		proposal = message.original
+	}
+	if message.role != "ASSISTANT" || message.text == "" ||
+		message.position.Message+1 != references[userID].position.Message ||
+		(message.partial && !allowPartial) || (references.IsShortAcceptance(userID) && asksForChoice(proposal)) {
 		return ""
 	}
 	return id
@@ -258,7 +337,7 @@ func asksForChoice(text string) bool {
 
 func (references EvidenceReferences) IsShortAcceptance(id string) bool {
 	text, ok := references.Resolve(id)
-	if !ok {
+	if !ok || references[strings.TrimSpace(id)].partial {
 		return false
 	}
 	normalized := strings.Trim(normalizedText(text), " .!,")

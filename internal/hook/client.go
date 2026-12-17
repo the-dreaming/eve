@@ -2,6 +2,7 @@ package hook
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -15,8 +16,10 @@ import (
 func Run(action, source, dataDirectory, listenAddress string, input io.Reader, output io.Writer) {
 	// Leave time for the hook process to exit before the host deadline.
 	timeout := 3 * time.Second
-	if action == "digest" || action == "reset" {
+	if action == "reset" {
 		timeout = 1500 * time.Millisecond
+	} else if action == "digest" {
+		timeout = 10 * time.Second
 	}
 	run(action, source, dataDirectory, listenAddress, input, output, &http.Client{Timeout: timeout})
 }
@@ -26,9 +29,6 @@ type httpDoer interface {
 }
 
 func run(action, source, dataDirectory, listenAddress string, input io.Reader, output io.Writer, client httpDoer) {
-	if os.Getenv("EVE_AGENT_EXEC") != "" || os.Getenv("LUCIEN_AGENT_EXEC") != "" {
-		return
-	}
 	payloadBytes, _ := io.ReadAll(io.LimitReader(input, 4<<20))
 	var payload api.HookPayload
 	if json.Unmarshal(payloadBytes, &payload) != nil {
@@ -55,9 +55,17 @@ func run(action, source, dataDirectory, listenAddress string, input io.Reader, o
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
+		if endpoint == "/digest" {
+			fmt.Fprintf(os.Stderr, "eve hook digest: request failed (%v); digest may not have been queued\n", err)
+		}
 		return
 	}
 	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
+		fmt.Fprintf(os.Stderr, "eve hook %s: service returned %s: %s\n", action, response.Status, strings.TrimSpace(string(body)))
+		return
+	}
 	if endpoint != "/recall" && endpoint != "/bootstrap" {
 		return
 	}

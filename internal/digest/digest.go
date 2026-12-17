@@ -1,14 +1,11 @@
 package digest
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -56,12 +53,6 @@ type decisionRecord struct {
 }
 
 const JSONSchema = `{"type":"object","additionalProperties":false,"required":["problems","facts","preferences","decisions"],"properties":{"problems":{"type":"array","maxItems":6,"items":{"type":"object","additionalProperties":false,"required":["problem","context","solution","root_cause","evidence","visibility"],"properties":{"problem":{"type":"string"},"context":{"type":"string"},"solution":{"type":"string"},"root_cause":{"type":"string"},"evidence":{"type":"string"},"visibility":{"type":"string","enum":["global","project"]}}}},"facts":{"type":"array","maxItems":6,"items":{"type":"object","additionalProperties":false,"required":["fact","area","status","evidence","visibility"],"properties":{"fact":{"type":"string"},"area":{"type":"string"},"status":{"type":"string","enum":["current","planned"]},"evidence":{"type":"string"},"visibility":{"type":"string","enum":["global","project"]}}}},"preferences":{"type":"array","maxItems":6,"items":{"type":"object","additionalProperties":false,"required":["preference","why","applies_to","evidence","acceptance","acceptance_evidence","visibility"],"properties":{"preference":{"type":"string"},"why":{"type":"string"},"applies_to":{"type":"string"},"evidence":{"type":"string"},"acceptance":{"type":"string","enum":["explicit","implicit"]},"acceptance_evidence":{"type":"string"},"visibility":{"type":"string","enum":["global","project"]}}}},"decisions":{"type":"array","maxItems":6,"items":{"type":"object","additionalProperties":false,"required":["decision","rejected","why","evidence","acceptance","acceptance_evidence","visibility"],"properties":{"decision":{"type":"string"},"rejected":{"type":"string"},"why":{"type":"string"},"evidence":{"type":"string"},"acceptance":{"type":"string","enum":["explicit","implicit"]},"acceptance_evidence":{"type":"string"},"visibility":{"type":"string","enum":["global","project"]}}}}}}`
-
-type transcriptMessage struct {
-	role    string
-	content any
-	source  string
-}
 
 // Audit describes validation and selection of structured model candidates.
 type Audit struct {
@@ -155,78 +146,6 @@ Project: %s
 Return the JSON object now.`, description, evidenceGuidance, acceptanceGuidance, project, contentLabel, content)
 }
 
-func TranscriptSpine(data []byte) string {
-	var out []string
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		var row map[string]any
-		if json.Unmarshal(scanner.Bytes(), &row) != nil {
-			continue
-		}
-		message, ok := parseTranscriptMessage(row)
-		if !ok {
-			continue
-		}
-		if text := transcriptText(message.content); strings.TrimSpace(text) != "" {
-			if containsInvalidExtractorExample(text) || containsInjectedContext(text) {
-				continue
-			}
-			out = append(out, transcriptPrefix(message)+": "+strings.TrimSpace(text))
-		}
-	}
-	return strings.Join(out, "\n\n")
-}
-
-func TranscriptTimestamp(data []byte, fallback time.Time) time.Time {
-	newest := time.Time{}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for scanner.Scan() {
-		var row map[string]any
-		if json.Unmarshal(scanner.Bytes(), &row) != nil {
-			continue
-		}
-		for _, container := range []map[string]any{row, mapValue(row["message"]), mapValue(row["payload"])} {
-			for _, key := range []string{"timestamp", "created_at", "time"} {
-				if parsed, ok := parseTimestamp(container[key]); ok && parsed.After(newest) {
-					newest = parsed
-				}
-			}
-		}
-	}
-	if newest.IsZero() {
-		newest = fallback
-	}
-	return newest.UTC()
-}
-
-func mapValue(value any) map[string]any {
-	result, _ := value.(map[string]any)
-	return result
-}
-
-func parseTimestamp(value any) (time.Time, bool) {
-	switch typed := value.(type) {
-	case string:
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
-			if parsed, err := time.Parse(layout, typed); err == nil {
-				return parsed, true
-			}
-		}
-	case float64:
-		seconds := int64(typed)
-		nanoseconds := int64((typed - float64(seconds)) * float64(time.Second))
-		if seconds > 1_000_000_000_000 {
-			seconds, nanoseconds = seconds/1000, seconds%1000*int64(time.Millisecond)
-		}
-		if seconds > 0 {
-			return time.Unix(seconds, nanoseconds), true
-		}
-	}
-	return time.Time{}, false
-}
-
 // TranscriptWindows keeps message boundaries intact and repeats complete messages
 // at window boundaries so an assistant proposal and its later user acceptance are
 // evaluated together. A message larger than maxChars is kept whole.
@@ -270,7 +189,7 @@ func TranscriptWindows(spine string, maxChars, overlapChars int) []string {
 func transcriptMessages(spine string) []string {
 	var messages []string
 	for _, block := range strings.Split(spine, "\n\n") {
-		if strings.HasPrefix(block, "USER: ") || strings.HasPrefix(block, "CODEX: ") || strings.HasPrefix(block, "CLAUDE: ") {
+		if strings.HasPrefix(block, "USER: ") || strings.HasPrefix(block, "ASSISTANT: ") {
 			messages = append(messages, block)
 			continue
 		}
@@ -294,88 +213,6 @@ Project: %s
 Candidate batches:%s
 
 Return the consolidated JSON object now.`, project, batches.String())
-}
-
-func parseTranscriptMessage(row map[string]any) (transcriptMessage, bool) {
-	recordType, _ := row["type"].(string)
-	message, _ := row["message"].(map[string]any)
-	payload, _ := row["payload"].(map[string]any)
-
-	var parsed transcriptMessage
-	switch recordType {
-	case "user", "assistant":
-		parsed = transcriptMessage{role: recordType, content: message["content"], source: "Claude"}
-	case "response_item":
-		if payload["type"] == "message" {
-			parsed.role, _ = payload["role"].(string)
-			parsed.content = payload["content"]
-			parsed.source = "Codex"
-		}
-	case "event_msg":
-		parsed = parseCodexEventMessage(payload)
-	}
-	return parsed, parsed.role == "user" || parsed.role == "assistant"
-}
-
-func parseCodexEventMessage(payload map[string]any) transcriptMessage {
-	eventType, _ := payload["type"].(string)
-	switch eventType {
-	case "user_message":
-		return transcriptMessage{role: "user", content: payload["message"], source: "Codex"}
-	case "agent_message":
-		return transcriptMessage{role: "assistant", content: payload["message"], source: "Codex"}
-	default:
-		return transcriptMessage{}
-	}
-}
-
-func transcriptPrefix(message transcriptMessage) string {
-	if message.role == "user" {
-		return "USER"
-	}
-	if message.source == "Codex" {
-		return "CODEX"
-	}
-	return "CLAUDE"
-}
-
-func containsInvalidExtractorExample(text string) bool {
-	for _, marker := range []string{"durable self-contained state", "standing instruction", "settled choice"} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func containsInjectedContext(text string) bool {
-	return strings.HasPrefix(strings.TrimSpace(text), "<environment_context>")
-}
-
-func transcriptText(content any) string {
-	if text, ok := content.(string); ok {
-		return text
-	}
-	blocks, ok := content.([]any)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	for _, raw := range blocks {
-		block, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		kind, _ := block["type"].(string)
-		if kind != "text" && kind != "input_text" && kind != "output_text" {
-			continue
-		}
-		text, _ := block["text"].(string)
-		if strings.TrimSpace(text) != "" {
-			parts = append(parts, text)
-		}
-	}
-	return strings.Join(parts, "\n")
 }
 
 func ParseRecords(text, spine string) ([]knowledge.Document, error) {
@@ -787,10 +624,8 @@ func evidenceInSpine(spine, evidence string, userOnly bool) bool {
 		switch {
 		case strings.HasPrefix(block, "USER: "):
 			role, content = "user", strings.TrimPrefix(block, "USER: ")
-		case strings.HasPrefix(block, "CODEX: "):
-			role, content = "assistant", strings.TrimPrefix(block, "CODEX: ")
-		case strings.HasPrefix(block, "CLAUDE: "):
-			role, content = "assistant", strings.TrimPrefix(block, "CLAUDE: ")
+		case strings.HasPrefix(block, "ASSISTANT: "):
+			role, content = "assistant", strings.TrimPrefix(block, "ASSISTANT: ")
 		case strings.HasPrefix(block, "[Middle messages omitted."):
 			role = ""
 		}
@@ -830,10 +665,8 @@ func evidenceBlockIndex(spine, evidence, wantedRole string, minimumLength int) i
 		switch {
 		case strings.HasPrefix(block, "USER: "):
 			role, content = "user", strings.TrimPrefix(block, "USER: ")
-		case strings.HasPrefix(block, "CODEX: "):
-			role, content = "assistant", strings.TrimPrefix(block, "CODEX: ")
-		case strings.HasPrefix(block, "CLAUDE: "):
-			role, content = "assistant", strings.TrimPrefix(block, "CLAUDE: ")
+		case strings.HasPrefix(block, "ASSISTANT: "):
+			role, content = "assistant", strings.TrimPrefix(block, "ASSISTANT: ")
 		case strings.HasPrefix(block, "[Middle messages omitted."):
 			role = ""
 		}
@@ -917,7 +750,7 @@ func (discard Discard) DecisionEvidence() (claim, evidenceIDs, replyIDs string, 
 		return "", "", "", false
 	}
 	switch discard.Reason {
-	case "evidence_not_from_user", "insufficient_direct_decision_evidence", "implicit_acceptance_needs_context_review",
+	case "evidence_not_from_user", "insufficient_direct_decision_evidence", "implicit_acceptance_needs_context_review", "implicit_claim_not_from_assistant", "implicit_acceptance_not_from_later_user",
 		"operational_message_is_not_acceptance", "discussion_is_not_acceptance", "confirmation_question_is_not_acceptance":
 		return record.Decision, record.Evidence, record.AcceptanceEvidence, true
 	}
@@ -926,6 +759,29 @@ func (discard Discard) DecisionEvidence() (claim, evidenceIDs, replyIDs string, 
 
 // RecoverDecision feeds the corrected citation through the ordinary role and scope validation.
 func (audit *Audit) RecoverDecision(discard Discard, userID, proposalID, spine string, references EvidenceReferences) (knowledge.Document, bool) {
+	return audit.recoverDecision(discard, userID, proposalID, spine, references)
+}
+
+func (audit *Audit) RecoverReviewedPartialDecision(discard Discard, userID, proposalID, spine string, references EvidenceReferences) (knowledge.Document, bool) {
+	if proposalID == "" || proposalID != references.PartialPrecedingProposal(userID) {
+		return knowledge.Document{}, false
+	}
+	copyRefs := make(EvidenceReferences, len(references))
+	for id, ref := range references {
+		copyRefs[id] = ref
+	}
+	ref := copyRefs[proposalID]
+	ref.text = ref.original
+	ref.partial = false
+	copyRefs[proposalID] = ref
+	document, ok := audit.recoverDecision(discard, userID, proposalID, spine, copyRefs)
+	if ok {
+		document.Metadata["partial_proposal_reviewed"] = true
+	}
+	return document, ok
+}
+
+func (audit *Audit) recoverDecision(discard Discard, userID, proposalID, spine string, references EvidenceReferences) (knowledge.Document, bool) {
 	record, ok := discard.Candidate.(decisionRecord)
 	if !ok {
 		return knowledge.Document{}, false

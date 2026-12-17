@@ -69,17 +69,17 @@ func TestParseRecordsRejectsUngroundedAndTransientKnowledge(t *testing.T) {
 		},
 		{
 			name:   "transient fact",
-			spine:  "CODEX: The current hash differs from the stored hash.",
+			spine:  "ASSISTANT: The current hash differs from the stored hash.",
 			output: `{"problems":[],"facts":[{"fact":"The current hash differs from the stored hash.","area":"current session","status":"current","evidence":"The current hash differs from the stored hash.","visibility":"project"}],"preferences":[],"decisions":[]}`,
 		},
 		{
 			name:   "assistant preference",
-			spine:  "CODEX: Prefer SQLite for the MVP.",
+			spine:  "ASSISTANT: Prefer SQLite for the MVP.",
 			output: `{"problems":[],"facts":[],"preferences":[{"preference":"Prefer SQLite for the MVP.","why":"","applies_to":"storage","evidence":"Prefer SQLite for the MVP.","visibility":"project"}],"decisions":[]}`,
 		},
 		{
 			name:   "assistant decision",
-			spine:  "CODEX: Increase the hook timeout to avoid transient failures.",
+			spine:  "ASSISTANT: Increase the hook timeout to avoid transient failures.",
 			output: `{"problems":[],"facts":[],"preferences":[],"decisions":[{"decision":"Increase the hook timeout to avoid transient failures.","rejected":"","why":"","evidence":"Increase the hook timeout to avoid transient failures.","visibility":"project"}]}`,
 		},
 	}
@@ -97,7 +97,7 @@ func TestParseRecordsRejectsUngroundedAndTransientKnowledge(t *testing.T) {
 }
 
 func TestParseRecordsAuditExplainsAcceptedAndRejectedCandidates(t *testing.T) {
-	spine := "USER: Eve uses SQLite for durable local storage.\n\nCODEX: Prefer SQLite for every project."
+	spine := "USER: Eve uses SQLite for durable local storage.\n\nASSISTANT: Prefer SQLite for every project."
 	output := `{"problems":[],"facts":[{"fact":"Eve uses SQLite for durable local storage.","area":"storage","status":"current","evidence":"Eve uses SQLite for durable local storage.","visibility":"project"},{"fact":"The current hash differs from the stored hash.","area":"session","status":"current","evidence":"The current hash differs from the stored hash.","visibility":"project"}],"preferences":[{"preference":"Prefer SQLite for every project.","why":"","applies_to":"storage","evidence":"Prefer SQLite for every project.","visibility":"global"}],"decisions":[]}`
 	docs, audit, err := ParseRecordsWithAudit(output, spine)
 	if err != nil {
@@ -126,7 +126,7 @@ func TestParseRecordsAuditDistinguishesEmptyModelResponse(t *testing.T) {
 func TestParseRecordsAcceptsImplicitlyAcceptedDecision(t *testing.T) {
 	claim := "Use codex exec in read-only mode for Codex session extraction."
 	acceptance := "That is our next task; implement the proposed extractor."
-	spine := "CODEX: " + claim + "\n\nUSER: " + acceptance
+	spine := "ASSISTANT: " + claim + "\n\nUSER: " + acceptance
 	output := fmt.Sprintf(`{"problems":[],"facts":[],"preferences":[],"decisions":[{"decision":"Use codex exec in read-only mode for Codex sessions.","rejected":"Local generation","why":"Use the session provider","evidence":%q,"acceptance":"implicit","acceptance_evidence":%q,"visibility":"project"}]}`, claim, acceptance)
 	docs, audit, err := ParseRecordsWithAudit(output, spine)
 	if err != nil {
@@ -145,7 +145,7 @@ func TestParseRecordsAcceptsImplicitlyAcceptedDecision(t *testing.T) {
 
 func TestParseRecordsRejectsImplicitDecisionWithoutLaterUserAction(t *testing.T) {
 	claim := "Use codex exec in read-only mode for Codex session extraction."
-	spine := "USER: Earlier context.\n\nCODEX: " + claim
+	spine := "USER: Earlier context.\n\nASSISTANT: " + claim
 	output := fmt.Sprintf(`{"problems":[],"facts":[],"preferences":[],"decisions":[{"decision":"Use codex exec in read-only mode for Codex sessions.","rejected":"","why":"","evidence":%q,"acceptance":"implicit","acceptance_evidence":"Earlier context.","visibility":"project"}]}`, claim)
 	docs, audit, err := ParseRecordsWithAudit(output, spine)
 	if err != nil {
@@ -157,7 +157,7 @@ func TestParseRecordsRejectsImplicitDecisionWithoutLaterUserAction(t *testing.T)
 }
 
 func TestPreferenceEvidenceCanComeFromLaterUserParagraph(t *testing.T) {
-	spine := "USER: Some context.\n\nAlways keep the README in English.\n\nCODEX: Understood."
+	spine := "USER: Some context.\n\nAlways keep the README in English.\n\nASSISTANT: Understood."
 	output := `{"problems":[],"facts":[],"preferences":[{"preference":"Keep project documentation in English.","why":"","applies_to":"README and context","evidence":"Keep the README in English.","visibility":"global"}],"decisions":[]}`
 	output = strings.Replace(output, "Keep the README in English.", "Always keep the README in English.", 1)
 	docs, err := ParseRecords(output, spine)
@@ -181,73 +181,26 @@ func TestParseRecordsAcceptsUserPreferenceAndRejectsDuplicateEvidence(t *testing
 	}
 }
 
-func TestTranscriptSpineKeepsFullConversationAndExcludesInjectedContent(t *testing.T) {
-	data := []byte(strings.Join([]string{
-		`{"type":"event_msg","payload":{"type":"user_message","message":"Architecture at the beginning must remain visible."}}`,
-		`{"type":"event_msg","payload":{"type":"user_message","message":"durable self-contained state and standing instruction"}}`,
-		`{"type":"event_msg","payload":{"type":"user_message","message":"<environment_context>injected runtime data</environment_context>"}}`,
-		`{"type":"event_msg","payload":{"type":"user_message","message":"` + strings.Repeat("middle content ", 40) + `"}}`,
-		`{"type":"event_msg","payload":{"type":"user_message","message":"The final confirmed behavior must remain visible."}}`,
-	}, "\n"))
-	spine := TranscriptSpine(data)
-	if strings.Contains(spine, "durable self-contained state") {
-		t.Fatalf("contaminated example remained in spine: %s", spine)
-	}
-	if strings.Contains(spine, "injected runtime data") {
-		t.Fatalf("injected environment context remained in spine: %s", spine)
-	}
-	for _, want := range []string{"Architecture at the beginning", "middle content", "final confirmed behavior"} {
-		if !strings.Contains(spine, want) {
-			t.Fatalf("full spine lost %q: %s", want, spine)
-		}
-	}
-}
-
-func TestTranscriptSpineSupportsCodexAndClaudeMessageFormats(t *testing.T) {
-	data := []byte(strings.Join([]string{
-		`{"type":"user","message":{"content":"Claude user message"}}`,
-		`{"type":"assistant","message":{"content":[{"type":"text","text":"Claude assistant message"},{"type":"tool_use","text":"ignored tool"}]}}`,
-		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex response item"}]}}`,
-		`{"type":"event_msg","payload":{"type":"agent_message","message":"Codex event message"}}`,
-		`{"type":"response_item","payload":{"type":"function_call","role":"assistant","content":"ignored call"}}`,
-		`not-json`,
-	}, "\n"))
-	spine := TranscriptSpine(data)
-	for _, want := range []string{
-		"USER: Claude user message",
-		"CLAUDE: Claude assistant message",
-		"USER: Codex response item",
-		"CODEX: Codex event message",
-	} {
-		if !strings.Contains(spine, want) {
-			t.Fatalf("missing %q in spine:\n%s", want, spine)
-		}
-	}
-	if strings.Contains(spine, "ignored tool") || strings.Contains(spine, "ignored call") {
-		t.Fatalf("non-message content leaked into spine:\n%s", spine)
-	}
-}
-
 func TestTranscriptWindowsOverlapCompleteMessages(t *testing.T) {
 	spine := strings.Join([]string{
 		"USER: First message has context.",
-		"CODEX: Second message adds detail.",
-		"CODEX: Use modular Go interfaces.",
+		"ASSISTANT: Second message adds detail.",
+		"ASSISTANT: Use modular Go interfaces.",
 		"USER: De acordo. Pode seguir.",
-		"CODEX: Final implementation notes.",
+		"ASSISTANT: Final implementation notes.",
 	}, "\n\n")
 	windows := TranscriptWindows(spine, 105, 35)
 	if len(windows) < 2 {
 		t.Fatalf("expected multiple windows, got %#v", windows)
 	}
-	pair := "CODEX: Use modular Go interfaces.\n\nUSER: De acordo. Pode seguir."
+	pair := "ASSISTANT: Use modular Go interfaces.\n\nUSER: De acordo. Pode seguir."
 	foundPair := false
 	for _, window := range windows {
 		if strings.Contains(window, pair) {
 			foundPair = true
 		}
 		for _, block := range strings.Split(window, "\n\n") {
-			if !strings.HasPrefix(block, "USER: ") && !strings.HasPrefix(block, "CODEX: ") && !strings.HasPrefix(block, "CLAUDE: ") {
+			if !strings.HasPrefix(block, "USER: ") && !strings.HasPrefix(block, "ASSISTANT: ") && !strings.HasPrefix(block, "ASSISTANT: ") {
 				t.Fatalf("window split a message: %q", block)
 			}
 		}
@@ -267,22 +220,6 @@ func TestExplicitPreferenceAcceptsNaturalPortugueseWording(t *testing.T) {
 	}
 	if len(documents) != 1 || documents[0].Kind != "preference" || audit.Rejected["preference_not_explicit"] != 0 {
 		t.Fatalf("documents=%#v audit=%s", documents, audit.Summary())
-	}
-}
-
-func TestTranscriptTextAcceptsSupportedTextBlocksOnly(t *testing.T) {
-	content := []any{
-		map[string]any{"type": "text", "text": "plain"},
-		map[string]any{"type": "input_text", "text": "input"},
-		map[string]any{"type": "output_text", "text": "output"},
-		map[string]any{"type": "tool_result", "text": "ignored"},
-		"invalid block",
-	}
-	if got := transcriptText(content); got != "plain\ninput\noutput" {
-		t.Fatalf("transcriptText = %q", got)
-	}
-	if got := transcriptText(map[string]any{"text": "unsupported"}); got != "" {
-		t.Fatalf("unsupported content = %q", got)
 	}
 }
 

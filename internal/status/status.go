@@ -54,21 +54,22 @@ type Health struct {
 }
 
 type Report struct {
-	Version        string                `json:"version"`
-	Binary         string                `json:"binary"`
-	DataDirectory  string                `json:"data_directory"`
-	ConfigPath     string                `json:"config_path"`
-	ServiceAddress string                `json:"service_address"`
-	Configured     bool                  `json:"configured"`
-	ConfigError    string                `json:"config_error,omitempty"`
-	Service        platform.ServiceState `json:"service"`
-	Healthy        bool                  `json:"healthy"`
-	Ready          bool                  `json:"ready"`
-	Health         Health                `json:"health"`
-	ServiceError   string                `json:"service_error,omitempty"`
-	Startup        string                `json:"startup,omitempty"`
-	Model          Model                 `json:"model"`
-	Integrations   []Integration         `json:"integrations"`
+	Version         string                `json:"version"`
+	Binary          string                `json:"binary"`
+	DataDirectory   string                `json:"data_directory"`
+	ConfigPath      string                `json:"config_path"`
+	ServiceAddress  string                `json:"service_address"`
+	Configured      bool                  `json:"configured"`
+	ConfigError     string                `json:"config_error,omitempty"`
+	Service         platform.ServiceState `json:"service"`
+	Healthy         bool                  `json:"healthy"`
+	Ready           bool                  `json:"ready"`
+	Health          Health                `json:"health"`
+	ServiceError    string                `json:"service_error,omitempty"`
+	Startup         string                `json:"startup,omitempty"`
+	Model           Model                 `json:"model"`
+	GenerationModel Model                 `json:"generation_model"`
+	Integrations    []Integration         `json:"integrations"`
 }
 
 func Inspect(ctx context.Context, version, listenAddress string) Report {
@@ -90,7 +91,8 @@ func Inspect(ctx context.Context, version, listenAddress string) Report {
 		return report
 	}
 	report.Configured = true
-	report.Model = inspectModel(report.DataDirectory, configuration.Embedding)
+	report.Model = inspectModel(report.DataDirectory, configuration.Embedding.Name(), configuration.Embedding.URI, configuration.Embedding.Pooling)
+	report.GenerationModel = inspectModel(report.DataDirectory, configuration.Generation.Name(), configuration.Generation.URI, "")
 	for _, definition := range agent.Definitions() {
 		name := definition.Name
 		integration := Integration{Name: name, Selected: configuration.Enabled(name)}
@@ -128,7 +130,7 @@ func Inspect(ctx context.Context, version, listenAddress string) Report {
 }
 
 func ready(report Report) bool {
-	if !report.Configured || !report.Service.Registered || !report.Service.Running || !report.Healthy || !report.Model.Cached {
+	if !report.Configured || !report.Service.Registered || !report.Service.Running || !report.Healthy || !report.Model.Cached || !report.GenerationModel.Cached {
 		return false
 	}
 	for _, integration := range report.Integrations {
@@ -164,11 +166,11 @@ func inspectHealth(ctx context.Context, report *Report, listenAddress string) {
 	}
 }
 
-func inspectModel(dataDirectory string, configuration appconfig.EmbeddingConfig) Model {
-	result := Model{Name: configuration.Name(), URI: configuration.URI, Pooling: configuration.Pooling}
+func inspectModel(dataDirectory, name, uri, pooling string) Model {
+	result := Model{Name: name, URI: uri, Pooling: pooling}
 	modelsDirectory := filepath.Join(dataDirectory, "models")
 	_ = filepath.WalkDir(modelsDirectory, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() || entry.Name() != configuration.Name() {
+		if err != nil || entry.IsDir() || entry.Name() != name {
 			return nil
 		}
 		if info, infoErr := entry.Info(); infoErr == nil {
@@ -251,6 +253,19 @@ func Write(writer io.Writer, report Report, asJSON, verbose bool) error {
 		fmt.Fprintln(writer, "  URI       "+report.Model.URI)
 		if report.Model.Path != "" {
 			fmt.Fprintln(writer, "  Cache     "+report.Model.Path)
+		}
+	}
+
+	fmt.Fprintln(writer, "\nGeneration")
+	if report.GenerationModel.Cached {
+		fmt.Fprintf(writer, "  ✓ %s (%s)\n", report.GenerationModel.Name, formatBytes(report.GenerationModel.Size))
+	} else {
+		fmt.Fprintln(writer, "  ✗ Model is not cached: "+report.GenerationModel.Name)
+	}
+	if verbose {
+		fmt.Fprintln(writer, "  URI       "+report.GenerationModel.URI)
+		if report.GenerationModel.Path != "" {
+			fmt.Fprintln(writer, "  Cache     "+report.GenerationModel.Path)
 		}
 	}
 

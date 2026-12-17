@@ -72,7 +72,7 @@ func TestHelpDescribesSearchAndTextIngest(t *testing.T) {
 		}
 	}
 	var ingest bytes.Buffer
-	if !writeCommandHelp(&ingest, "ingest") || !strings.Contains(ingest.String(), "--text") || !strings.Contains(ingest.String(), "same pipeline as session digest") || !strings.Contains(ingest.String(), "Provider selection is automatic") {
+	if !writeCommandHelp(&ingest, "ingest") || !strings.Contains(ingest.String(), "--text") || !strings.Contains(ingest.String(), "same pipeline as session digest") || strings.Contains(ingest.String(), "--provider") {
 		t.Fatalf("ingest help = %q", ingest.String())
 	}
 }

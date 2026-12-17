@@ -2,7 +2,9 @@ package hook
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -113,11 +115,6 @@ func TestRunResetsContextBeforeCompaction(t *testing.T) {
 	}
 }
 
-func TestRunSkipsNestedAgentExecution(t *testing.T) {
-	t.Setenv("EVE_AGENT_EXEC", "1")
-	Run("digest", "codex", t.TempDir(), "127.0.0.1:1", strings.NewReader(`{"session_id":"nested"}`), &bytes.Buffer{})
-}
-
 func TestWritePromptHookOutputIsSilentWithoutContext(t *testing.T) {
 	var output bytes.Buffer
 	if err := WritePromptOutput(&output, "  \n"); err != nil {
@@ -125,5 +122,33 @@ func TestWritePromptHookOutputIsSilentWithoutContext(t *testing.T) {
 	}
 	if output.Len() != 0 {
 		t.Fatalf("empty context produced output %q", output.String())
+	}
+}
+
+type failingHTTPClient struct{ err error }
+
+func (c failingHTTPClient) Do(*http.Request) (*http.Response, error) { return nil, c.err }
+
+func TestDigestReportsTransportFailures(t *testing.T) {
+	for _, failure := range []error{context.DeadlineExceeded, errors.New("connection refused")} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			previous := os.Stderr
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stderr = w
+			run("digest", "claude", t.TempDir(), "localhost:1", strings.NewReader(`{"session_id":"s"}`), &bytes.Buffer{}, failingHTTPClient{failure})
+			w.Close()
+			os.Stderr = previous
+			data, err := io.ReadAll(r)
+			r.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), "digest may not have been queued") || !strings.Contains(string(data), failure.Error()) {
+				t.Fatalf("stderr=%q", data)
+			}
+		})
 	}
 }

@@ -10,7 +10,7 @@ import (
 )
 
 func TestRuntimeClaimsRejectLogAsDatabaseAndCorrectRecallCause(t *testing.T) {
-	spine := "CODEX: The database is described in /data/eve/logs/service.log, and the database itself is memory.sqlite.\n\nCODEX: The recall hook logs cancellation while entering search.\n\nCODEX: The log measured recall search: embedding=4.646s search=0s error=context deadline exceeded."
+	spine := "ASSISTANT: The database is described in /data/eve/logs/service.log, and the database itself is memory.sqlite.\n\nASSISTANT: The recall hook logs cancellation while entering search.\n\nASSISTANT: The log measured recall search: embedding=4.646s search=0s error=context deadline exceeded."
 	request := Request{Spine: spine, DatabasePath: "/data/eve/memory.sqlite", ServiceLogPath: "/data/eve/logs/service.log"}
 	_, references := digest.ReferenceWindow(spine, 1)
 	response := `{"problems":[{"problem":"Hook timeout during recall search phase","context":"Recall search logged the cancellation","solution":"Log durations for each step","root_cause":"The search phase consumes a significant portion of the deadline","evidence":"W1M2","visibility":"project"}],
@@ -29,7 +29,7 @@ func TestRuntimeClaimsRejectLogAsDatabaseAndCorrectRecallCause(t *testing.T) {
 }
 
 func TestDecisionRecoveryRequiresNearbyLiteralUserEvidence(t *testing.T) {
-	spine := "CODEX: Sem a configuração, a deduplicação roda nos modos local e agent.\n\nUSER: Pode tirar a configuração que habilita / desabilita. Deveria estar sempre habilitado.\n\nCODEX: Removi a configuração de deduplicação."
+	spine := "ASSISTANT: Sem a configuração, a deduplicação roda nos modos local e agent.\n\nUSER: Pode tirar a configuração que habilita / desabilita. Deveria estar sempre habilitado.\n\nASSISTANT: Removi a configuração de deduplicação."
 	_, references := digest.ReferenceWindow(spine, 1)
 	response := `{"problems":[],"facts":[],"preferences":[],"decisions":[
 		{"decision":"Habilitar a deduplicação nos modos local e agent","evidence":"W1M1","acceptance":"explicit","visibility":"project"},
@@ -56,7 +56,7 @@ func TestDecisionRecoveryDistinguishesQuestionAndContextualOK(t *testing.T) {
 	}{
 		{
 			name:          "question followed by a concrete proposal and ok",
-			spine:         "USER: O que você sugere para corrigir o caso principal?\n\nCODEX: Proponho remover o limite de quatro fatos por categoria.\n\nUSER: ok",
+			spine:         "USER: O que você sugere para corrigir o caso principal?\n\nASSISTANT: Proponho remover o limite de quatro fatos por categoria.\n\nUSER: ok",
 			modelResponse: `{"evidence_id":"W1M3","acceptance":"implicit"}`,
 			wantImplicit:  true,
 		},
@@ -67,7 +67,7 @@ func TestDecisionRecoveryDistinguishesQuestionAndContextualOK(t *testing.T) {
 		},
 		{
 			name:          "ok after different options",
-			spine:         "USER: O que você sugere para corrigir o caso principal?\n\nCODEX: Podemos remover o limite de quatro fatos ou mantê-lo e alterar a ordenação. Qual opção prefere?\n\nUSER: ok",
+			spine:         "USER: O que você sugere para corrigir o caso principal?\n\nASSISTANT: Podemos remover o limite de quatro fatos ou mantê-lo e alterar a ordenação. Qual opção prefere?\n\nUSER: ok",
 			modelResponse: `{"evidence_id":"W1M3","acceptance":"implicit"}`,
 		},
 	} {
@@ -110,7 +110,7 @@ func TestDecisionRejectsNonAuthorizingRepliesAndKeepsExplicitChange(t *testing.T
 		reply := scenario.reply
 		for _, acceptance := range []string{"explicit", "implicit"} {
 			t.Run(acceptance+"/"+reply, func(t *testing.T) {
-				spine := "CODEX: Proponho remover o limite de quatro fatos por categoria.\n\nUSER: " + reply
+				spine := "ASSISTANT: Proponho remover o limite de quatro fatos por categoria.\n\nUSER: " + reply
 				_, refs := digest.ReferenceWindow(spine, 1)
 				evidenceID, acceptanceID := "W1M2", ""
 				if acceptance == "implicit" {
@@ -131,7 +131,7 @@ func TestDecisionRejectsNonAuthorizingRepliesAndKeepsExplicitChange(t *testing.T
 		}
 	}
 
-	spine := "CODEX: Proponho remover o limite de quatro fatos por categoria.\n\nUSER: Entendi. Tem um risco de perda de conhecimento, mas pode remover o limite de quatro fatos por categoria. Pode conferir nos logs?"
+	spine := "ASSISTANT: Proponho remover o limite de quatro fatos por categoria.\n\nUSER: Entendi. Tem um risco de perda de conhecimento, mas pode remover o limite de quatro fatos por categoria. Pode conferir nos logs?"
 	_, refs := digest.ReferenceWindow(spine, 1)
 	response := `{"problems":[],"facts":[],"preferences":[],"decisions":[{"decision":"Remover o limite de quatro fatos por categoria","evidence":"W1M1","acceptance":"explicit","visibility":"project"}]}`
 	documents, audit, err := digest.MergeWindowResponses([]digest.WindowResponse{{Text: response, References: refs}}, spine)
@@ -182,7 +182,7 @@ func TestDecisionRecoveryRejectsConfirmationQuestionAndReviewsExactProposal(t *t
 		},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			spine := "CODEX: Proponho aplicar o limite de quatro fatos após a revisão temporal. Também podemos melhorar a ordenação separadamente.\n\nUSER: " + scenario.reply
+			spine := "ASSISTANT: Proponho aplicar o limite de quatro fatos após a revisão temporal. Também podemos melhorar a ordenação separadamente.\n\nUSER: " + scenario.reply
 			_, refs := digest.ReferenceWindow(spine, 1)
 			response := fmt.Sprintf(`{"problems":[],"facts":[],"preferences":[],"decisions":[{"decision":%q,"evidence":"W1M1","acceptance":"implicit","acceptance_evidence":"W1M2","visibility":"project"}]}`, claim)
 			documents, audit, err := digest.MergeWindowResponses([]digest.WindowResponse{{Text: response, References: refs}}, spine)

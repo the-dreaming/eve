@@ -31,6 +31,9 @@ const GroundingGrammar = groundingSpace + `\{` + groundingSpace + `"rejections"`
 const (
 	groundingBatchSize  = 4
 	groundingInputBytes = 20_000
+	// Complete-context review remains bounded, but must fit a proposal larger
+	// than an extraction window plus its reply and record metadata.
+	partialReviewInputBytes = 64_000
 )
 
 func (extractor *Generative) verifyGrounding(ctx context.Context, request Request, documents []knowledge.Document, references digest.EvidenceReferences, audit *digest.Audit) ([]knowledge.Document, error) {
@@ -118,10 +121,14 @@ func (extractor *Generative) verifyGroundingBatch(ctx context.Context, request R
 		}
 	}
 	// Split large batches rather than judge a record against truncated evidence.
-	if input.Len() > groundingInputBytes {
+	inputLimit := groundingInputBytes
+	if len(batch) == 1 && batch[0].Metadata["partial_proposal_reviewed"] == true {
+		inputLimit = partialReviewInputBytes
+	}
+	if input.Len() > inputLimit {
 		if len(batch) == 1 {
-			log.Printf("digest %s: grounding skipped oversized evidence record=%q", request.SessionID, batch[0].SourceID)
-			return groundingBatchResult{}, nil
+			log.Printf("digest %s: grounding rejected oversized evidence record=%q", request.SessionID, batch[0].SourceID)
+			return groundingBatchResult{rejected: map[string]string{batch[0].SourceID: "oversized_evidence_unverified"}}, nil
 		}
 		return extractor.splitGroundingBatch(ctx, request, batch, references)
 	}
@@ -154,7 +161,13 @@ Records:
 			}
 		}
 		if attempt == 2 {
-			return groundingBatchResult{}, nil
+			rejected := make(map[string]string)
+			for _, document := range batch {
+				if document.Metadata["partial_proposal_reviewed"] == true {
+					rejected[document.SourceID] = "partial_proposal_grounding_unverified"
+				}
+			}
+			return groundingBatchResult{rejected: rejected}, nil
 		}
 		prompt = "Return exactly one complete JSON object with a rejections array. Use {\"rejections\":[]} when nothing is rejected. No commentary or Markdown.\n\n" + prompt
 	}

@@ -17,12 +17,13 @@ import (
 	"unicode/utf8"
 
 	"eve/internal/api"
-	"eve/internal/digest"
+	"eve/internal/conversation"
 	"eve/internal/extraction"
 	"eve/internal/knowledge"
 	"eve/internal/reconciliation"
 	"eve/internal/retrieval"
 	"eve/internal/storage/sqlite"
+	transcriptadapter "eve/internal/transcript"
 )
 
 const testEmbeddingVersion = "test-model-v1"
@@ -125,6 +126,28 @@ func requestJSON(t *testing.T, handler http.Handler, method, path, token string,
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, req)
 	return recorder
+}
+
+func TestRecallPolicyIsIndependentOfSource(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	if err := repo.Upsert(ctx, knowledge.Document{Source: "test", SourceID: "one", Title: "Cache", Content: "Go cache", Scope: knowledge.ScopeGlobal, Vector: []float32{1, 0}}); err != nil {
+		t.Fatal(err)
+	}
+	service := newTestService(repo, repo, &fakeModelEngine{}, 1)
+	request := ContextRequest{Source: "cli", SessionID: "s", Prompt: "Go cache"}
+	if _, ok := service.Recall(ctx, request, HookRecallPolicy); ok {
+		t.Fatal("hook policy accepted short query")
+	}
+	result, ok := service.Recall(ctx, request, CLIRecallPolicy)
+	if !ok || len(result.Hits) != 1 {
+		t.Fatalf("CLI policy: %#v %v", result, ok)
+	}
+	request.Source = "other"
+	result, ok = service.Recall(ctx, request, CLIRecallPolicy)
+	if !ok || len(result.Hits) != 1 {
+		t.Fatalf("source affected policy: %#v %v", result, ok)
+	}
 }
 
 func TestServiceRoutesAuthenticateAndRecallKnowledge(t *testing.T) {
@@ -383,15 +406,34 @@ func TestCLISearchAcceptsShortQueriesWithoutHookFooter(t *testing.T) {
 func TestDigestEndpointQueuesWithoutWaitingAndReportsFullQueue(t *testing.T) {
 	service := NewWithQueueCapacity(Dependencies{}, 1)
 	handler := service.Routes("secret")
-	payload := api.HookPayload{SessionID: "session", Transcript: "/tmp/transcript.jsonl"}
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeCodexTranscript(t, path, "hello")
+	payload := api.HookPayload{Source: "codex", SessionID: "session", Transcript: path}
 	first := requestJSON(t, handler, http.MethodPost, "/digest", "secret", payload)
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"queued":true`) {
 		t.Fatalf("first enqueue = %d %s", first.Code, first.Body.String())
 	}
+	writeCodexTranscript(t, path, "changed after enqueue")
 	second := requestJSON(t, handler, http.MethodPost, "/digest", "secret", payload)
 	if second.Code != http.StatusServiceUnavailable || !strings.Contains(second.Body.String(), "queue full") {
 		t.Fatalf("full queue response = %d %s", second.Code, second.Body.String())
 	}
+	captured := <-service.queue
+	if captured.Spine() != "USER: hello" {
+		t.Fatalf("queued snapshot changed: %q", captured.Spine())
+	}
+}
+
+func digestPayload(service *Service, ctx context.Context, payload api.HookPayload) error {
+	origin := payload.Source
+	if origin == "" {
+		origin = "codex"
+	}
+	captured, err := transcriptadapter.ReadTranscript(payload.Transcript, origin, payload.SessionID, projectName(payload.CWD))
+	if err != nil {
+		return err
+	}
+	return service.Digest(ctx, captured)
 }
 
 func writeCodexTranscript(t *testing.T, path string, messages ...string) {
@@ -420,7 +462,7 @@ func writeCodexTranscriptAt(t *testing.T, path, timestamp string, messages ...st
 func digestFactAt(t *testing.T, service *Service, path, sessionID, project, timestamp, evidence string) {
 	t.Helper()
 	writeCodexTranscriptAt(t, path, timestamp, evidence, strings.Repeat("Durable implementation context. ", 25))
-	if err := service.Digest(context.Background(), api.HookPayload{SessionID: sessionID, Source: "codex", Transcript: path, CWD: "/workspace/" + project}); err != nil {
+	if err := digestPayload(service, context.Background(), api.HookPayload{SessionID: sessionID, Source: "codex", Transcript: path, CWD: "/workspace/" + project}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -448,10 +490,10 @@ func TestDigestEndToEndDeduplicatesAndReplacesSessionKnowledge(t *testing.T) {
 	writeCodexTranscript(t, transcript, firstEvidence, filler)
 	payload := api.HookPayload{SessionID: "session-1", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}
 
-	if err := service.Digest(ctx, payload); err != nil {
+	if err := digestPayload(service, ctx, payload); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.Digest(ctx, payload); err != nil {
+	if err := digestPayload(service, ctx, payload); err != nil {
 		t.Fatal(err)
 	}
 	if models.generateCalls != 1 {
@@ -459,7 +501,7 @@ func TestDigestEndToEndDeduplicatesAndReplacesSessionKnowledge(t *testing.T) {
 	}
 
 	writeCodexTranscript(t, transcript, firstEvidence, filler, secondEvidence)
-	if err := service.Digest(ctx, payload); err != nil {
+	if err := digestPayload(service, ctx, payload); err != nil {
 		t.Fatal(err)
 	}
 	docs, err := repo.Documents(ctx)
@@ -486,7 +528,7 @@ func TestDigestStoresGlobalKnowledgeWithoutProjectRestriction(t *testing.T) {
 	service := newTestService(repo, repo, &fakeModelEngine{generated: []string{response}}, 1)
 	transcript := filepath.Join(t.TempDir(), "session.jsonl")
 	writeCodexTranscript(t, transcript, evidence, strings.Repeat("Additional durable engineering context. ", 20))
-	if err := service.Digest(ctx, api.HookPayload{SessionID: "global", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
+	if err := digestPayload(service, ctx, api.HookPayload{SessionID: "global", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
 		t.Fatal(err)
 	}
 	documents, err := repo.Documents(ctx)
@@ -595,6 +637,46 @@ func TestDigestUnifiesDuplicateKnowledgeAndPreservesBothRecords(t *testing.T) {
 	}
 }
 
+func TestDigestIgnoresFilteredTranscriptChanges(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	fact := "Eve runs as a persistent local Go daemon for prompt hooks."
+	models := &fakeModelEngine{generated: []string{groundedFactJSON(fact, "W1M1"), `{"facts":[]}`}}
+	svc := newTestService(repo, repo, models, 1)
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	writeCodexTranscript(t, path, fact, strings.Repeat("Durable context. ", 40))
+	payload := api.HookPayload{SessionID: "filtered", Source: "codex", Transcript: path, CWD: "/workspace/eve"}
+	if err := digestPayload(svc, ctx, payload); err != nil {
+		t.Fatal(err)
+	}
+	before, err := repo.Documents(ctx)
+	if err != nil || len(before) != 1 {
+		t.Fatalf("initial documents=%#v err=%v", before, err)
+	}
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"changed"}}` + "\n"); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := digestPayload(svc, ctx, payload); err != nil {
+		t.Fatal(err)
+	}
+	after, err := repo.Documents(ctx)
+	if err != nil || len(after) != 1 || after[0].SourceID != before[0].SourceID || after[0].Status != knowledge.StatusActive || models.generateCalls != 1 {
+		t.Fatalf("filtered change reprocessed: documents=%#v calls=%d err=%v", after, models.generateCalls, err)
+	}
+	sources, err := repo.Sources(ctx)
+	if err != nil || len(sources) != 1 || strings.Contains(sources[0].Content, "0001-01-01") || strings.Contains(sources[0].Content, "Timestamp") {
+		t.Fatalf("unexpected persisted timestamps: sources=%#v err=%v", sources, err)
+	}
+}
+
 func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	ctx := context.Background()
 	repo := openTestRepository(t)
@@ -612,7 +694,7 @@ func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	}
 	reconciler.err = errors.New("reconciliation unavailable")
 	writeCodexTranscriptAt(t, transcript, "2026-02-02T12:00:00Z", second, strings.Repeat("Durable implementation context. ", 25))
-	if err := service.Digest(ctx, api.HookPayload{SessionID: "session", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}); err == nil {
+	if err := digestPayload(service, ctx, api.HookPayload{SessionID: "session", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}); err == nil {
 		t.Fatal("digest succeeded while reconciliation failed")
 	}
 	documents, err := repo.Documents(ctx)
@@ -622,7 +704,11 @@ func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	if len(documents) != 1 || !strings.Contains(documents[0].Content, "persistent Go service") {
 		t.Fatalf("failed reconciliation replaced prior knowledge: %#v", documents)
 	}
-	if done, err := repo.HasSession(ctx, "session", SHA256Hex(firstData)); err != nil || !done {
+	firstConversation, err := transcriptadapter.ParseTranscript(firstData, "codex", "session", "eve", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, err := repo.HasSession(ctx, firstConversation.ID, SHA256Hex(firstData)); err != nil || !done {
 		t.Fatalf("previous transcript hash was not preserved: done=%v err=%v", done, err)
 	}
 }
@@ -668,8 +754,12 @@ func TestDigestKeepsAmbiguousAndCrossProjectKnowledgeActive(t *testing.T) {
 }
 
 func TestTranscriptChronologyUsesMessageTimestamp(t *testing.T) {
-	data := []byte("{\"timestamp\":\"2026-01-02T12:00:00Z\"}\n{\"payload\":{\"timestamp\":\"2026-01-03T12:00:00Z\"}}\n")
-	got := digest.TranscriptTimestamp(data, time.Unix(1, 0))
+	data := []byte("{\"type\":\"event_msg\",\"timestamp\":\"2026-01-02T12:00:00Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\",\"timestamp\":\"2026-01-03T12:00:00Z\"}}\n")
+	captured, err := transcriptadapter.ParseTranscript(data, "codex", "s", "p", time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := captured.SourceTime
 	if want := "2026-01-03T12:00:00Z"; got.Format(time.RFC3339) != want {
 		t.Fatalf("timestamp=%s want=%s", got, want)
 	}
@@ -684,12 +774,12 @@ func TestDigestFailurePreservesPreviouslyStoredKnowledge(t *testing.T) {
 	transcript := filepath.Join(t.TempDir(), "session.jsonl")
 	writeCodexTranscript(t, transcript, evidence, strings.Repeat("Durable context. ", 40))
 	payload := api.HookPayload{SessionID: "session-1", Transcript: transcript, CWD: "/workspace/eve"}
-	if err := service.Digest(ctx, payload); err != nil {
+	if err := digestPayload(service, ctx, payload); err != nil {
 		t.Fatal(err)
 	}
 
 	writeCodexTranscript(t, transcript, evidence, strings.Repeat("Changed context. ", 40))
-	if err := service.Digest(ctx, payload); err == nil {
+	if err := digestPayload(service, ctx, payload); err == nil {
 		t.Fatal("digest accepted two invalid model responses")
 	}
 	docs, err := repo.Documents(ctx)
@@ -709,7 +799,7 @@ func TestDigestRetriesOnceAfterTruncatedModelJSON(t *testing.T) {
 	service := newTestService(repo, repo, models, 1)
 	transcript := filepath.Join(t.TempDir(), "session.jsonl")
 	writeCodexTranscript(t, transcript, evidence, strings.Repeat("Technical discussion. ", 35))
-	if err := service.Digest(ctx, api.HookPayload{SessionID: "retry", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
+	if err := digestPayload(service, ctx, api.HookPayload{SessionID: "retry", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
 		t.Fatal(err)
 	}
 	if models.generateCalls != 2 {
@@ -734,7 +824,7 @@ func TestDigestShortTranscriptClearsOldSessionWithoutLoadingModel(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.Digest(ctx, api.HookPayload{SessionID: "short-session", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
+	if err := digestPayload(service, ctx, api.HookPayload{SessionID: "short-session", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
 		t.Fatal(err)
 	}
 	if models.generateCalls != 0 || models.embedCalls != 0 {
@@ -747,7 +837,11 @@ func TestDigestShortTranscriptClearsOldSessionWithoutLoadingModel(t *testing.T) 
 	if len(docs) != 1 || docs[0].Status != knowledge.StatusSuperseded {
 		t.Fatalf("old session knowledge was not retired: %#v", docs)
 	}
-	if done, err := repo.HasSession(ctx, "short-session", SHA256Hex(data)); err != nil || !done {
+	shortConversation, err := transcriptadapter.ParseTranscript(data, "codex", "short-session", "eve", time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done, err := repo.HasSession(ctx, shortConversation.ID, SHA256Hex(data)); err != nil || !done {
 		t.Fatalf("short session not marked: done=%v err=%v", done, err)
 	}
 }
@@ -943,7 +1037,7 @@ func TestLocalDigestKeepsOneProjectFactAndExplicitDecision(t *testing.T) {
 	})
 	transcript := filepath.Join(t.TempDir(), "session.jsonl")
 	writeCodexTranscript(t, transcript, decision+" "+preference, evidence+" "+distinct+" "+strings.Repeat("Additional context. ", 20))
-	if err := service.Digest(ctx, api.HookPayload{SessionID: "local-regression", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
+	if err := digestPayload(service, ctx, api.HookPayload{SessionID: "local-regression", Source: "codex", Transcript: transcript, CWD: "/workspace/eve"}); err != nil {
 		t.Fatal(err)
 	}
 	documents, err := repo.Documents(ctx)
@@ -999,5 +1093,271 @@ func TestDeduplicateSourceComparesTranslatedProblems(t *testing.T) {
 	result, err := service.deduplicateSourceDocuments(context.Background(), documents, knowledge.Source{})
 	if err != nil || len(result) != 2 || result[0].SourceID != "portuguese" || result[1].SourceID != "distinct" {
 		t.Fatalf("expected original and distinct incident, got %#v, error %v", result, err)
+	}
+}
+
+func TestDigestDistinctNormalizedConversationsInOneSession(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	svc := newTestService(repo, repo, &fakeModelEngine{}, 2)
+	a := conversation.Conversation{ID: "conversation-a", SessionID: "shared", Origin: "future", Project: "eve", ContentHash: "same", Messages: []conversation.Message{{Role: "user", Text: "first"}}}
+	b := a
+	b.ID = "conversation-b"
+	if err := svc.Digest(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Digest(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	session, err := repo.Session(ctx, "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(session.Sources) != 2 {
+		t.Fatalf("sources: %#v", session.Sources)
+	}
+	a.ContentHash = "changed"
+	a.Messages = append(a.Messages, conversation.Message{Role: "assistant", Text: "changed"})
+	if err := svc.Digest(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	session, err = repo.Session(ctx, "shared")
+	if err != nil || len(session.Sources) != 3 {
+		t.Fatalf("session=%#v err=%v", session, err)
+	}
+	for _, id := range []string{"conversation-a", "conversation-b"} {
+		hash := "same"
+		if id == "conversation-a" {
+			hash = "changed"
+		}
+		ok, err := repo.HasSession(ctx, id, hash)
+		if err != nil || !ok {
+			t.Fatalf("%s: %v %v", id, ok, err)
+		}
+	}
+	if _, err := repo.ForgetSession(ctx, "shared"); err != nil {
+		t.Fatal(err)
+	}
+	sources, err := repo.Sources(ctx)
+	if err != nil || len(sources) != 0 {
+		t.Fatalf("sources=%v err=%v", sources, err)
+	}
+}
+
+func TestDigestNormalizedConversationsKeepIndependentKnowledge(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	first := "Eve uses SQLite to store project knowledge."
+	second := "Eve displays diagnostics in its status command."
+	models := &fakeModelEngine{generated: []string{groundedFactJSON(first, "W1M1"), groundedFactJSON(second, "W1M1")}}
+	svc := newTestService(repo, repo, models, 2)
+	a := conversation.Conversation{ID: "a", SessionID: "session", Origin: "future", Project: "eve", ContentHash: "identical", Messages: []conversation.Message{{Role: "user", Text: first + " " + strings.Repeat("Additional technical context. ", 30)}}}
+	b := a
+	b.ID = "b"
+	b.Messages = []conversation.Message{{Role: "user", Text: second + " " + strings.Repeat("Additional technical context. ", 30)}}
+	for _, c := range []conversation.Conversation{a, b, b} {
+		if err := svc.Digest(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	docs, err := repo.Documents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 2 || docs[0].Status != knowledge.StatusActive || docs[1].Status != knowledge.StatusActive || models.generateCalls != 2 {
+		t.Fatalf("docs=%#v calls=%d", docs, models.generateCalls)
+	}
+	for _, d := range docs {
+		if d.Metadata["session_id"] != "session" {
+			t.Fatalf("provenance: %#v", d.Metadata)
+		}
+	}
+}
+
+func TestDigestRevertedTimestampLessConversationUpdatesSourceChronology(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	svc := New(Dependencies{Repository: repo})
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i, text := range []string{"A", "B", "A"} {
+		c := conversation.Conversation{ID: "id", SessionID: "session", Origin: "codex", ContentHash: text, SourceTime: base.Add(time.Duration(i) * time.Hour), Messages: []conversation.Message{{Role: "user", Text: text}}}
+		if err := svc.Digest(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sources, err := repo.Sources(ctx)
+	if err != nil || len(sources) != 2 {
+		t.Fatalf("sources=%v err=%v", sources, err)
+	}
+	for _, source := range sources {
+		if strings.Contains(source.Content, `"Text":"A"`) && source.CreatedAt != base.Add(2*time.Hour).Format(time.RFC3339Nano) {
+			t.Fatalf("reverted source chronology: %#v", source)
+		}
+	}
+}
+
+func TestDigestPersistsOnlyAvailableMessageTimestamps(t *testing.T) {
+	ctx := context.Background()
+	repo := openTestRepository(t)
+	svc := New(Dependencies{Repository: repo})
+	timestamp := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	captured := conversation.Conversation{ID: "id", SessionID: "session", Origin: "codex", ContentHash: "hash", Messages: []conversation.Message{
+		{Role: "user", Text: "without timestamp"},
+		{Role: "assistant", Text: "with timestamp", Timestamp: timestamp},
+	}}
+	if err := svc.Digest(ctx, captured); err != nil {
+		t.Fatal(err)
+	}
+	sources, err := repo.Sources(ctx)
+	if err != nil || len(sources) != 1 {
+		t.Fatalf("sources=%v err=%v", sources, err)
+	}
+	var messages []map[string]any
+	if err := json.Unmarshal([]byte(sources[0].Content), &messages); err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("messages=%v", messages)
+	}
+	if _, exists := messages[0]["Timestamp"]; exists || messages[1]["Timestamp"] != "2024-01-02T03:04:05Z" {
+		t.Fatalf("persisted timestamps: %v", messages)
+	}
+}
+
+func TestDigestCapturesSameSessionInOrder(t *testing.T) {
+	svc := NewWithQueueCapacity(Dependencies{}, 3)
+	started, unblock := make(chan struct{}), make(chan struct{})
+	svc.readTranscript = func(ctx context.Context, path, origin, session, project string) (conversation.Conversation, error) {
+		if path == "old" {
+			close(started)
+			<-unblock
+		}
+		return conversation.Conversation{ID: "id", Origin: origin, SessionID: session, ContentHash: path, SourceTime: time.Now()}, nil
+	}
+	done := make(chan int, 3)
+	request := func(path string) {
+		body := fmt.Sprintf(`{"session_id":"s","source":"codex","transcript_path":%q}`, path)
+		response := httptest.NewRecorder()
+		svc.handleDigest(response, httptest.NewRequest("POST", "/digest", strings.NewReader(body)))
+		done <- response.Code
+	}
+	go request("old")
+	<-started
+	waitForCount := func(count int) {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			svc.captureLock.Lock()
+			gate := svc.captures["codex\x00s"]
+			waiting := gate != nil && len(gate.waiters) == count
+			svc.captureLock.Unlock()
+			if waiting {
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatalf("capture count did not reach %d", count)
+			default:
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}
+	go request("middle")
+	waitForCount(2)
+	go request("new")
+	waitForCount(3)
+	close(unblock)
+	for i := 0; i < 3; i++ {
+		if code := <-done; code != http.StatusOK {
+			t.Fatalf("status=%d", code)
+		}
+	}
+	if old, middle, newer := <-svc.queue, <-svc.queue, <-svc.queue; old.ContentHash != "old" || middle.ContentHash != "middle" || newer.ContentHash != "new" {
+		t.Fatalf("queue order: %s, %s, %s", old.ContentHash, middle.ContentHash, newer.ContentHash)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	release, err := svc.lockCapture(context.Background(), "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := svc.lockCapture(ctx, "key"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v", err)
+	}
+	release()
+}
+
+func TestEnqueueConversationRequiresSourceTime(t *testing.T) {
+	svc := New(Dependencies{})
+	c := conversation.Conversation{ID: "id", SessionID: "s", Origin: "x", ContentHash: "h", Messages: []conversation.Message{{Role: "user", Text: "hello"}}}
+	if err := svc.EnqueueConversation(c); err == nil || !strings.Contains(err.Error(), "source time") {
+		t.Fatalf("missing source time error: %v", err)
+	}
+	if len(svc.queue) != 0 {
+		t.Fatal("invalid snapshot was queued")
+	}
+	c.SourceTime = time.Now()
+	if err := svc.EnqueueConversation(c); err != nil {
+		t.Fatalf("valid snapshot rejected: %v", err)
+	}
+}
+
+func TestCaptureGateCanceledWaiterDoesNotBlockNext(t *testing.T) {
+	svc := New(Dependencies{})
+	release, err := svc.lockCapture(context.Background(), "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	canceled := make(chan error, 1)
+	go func() {
+		_, err := svc.lockCapture(ctx, "key")
+		canceled <- err
+	}()
+	deadline := time.After(time.Second)
+	for {
+		svc.captureLock.Lock()
+		count := len(svc.captures["key"].waiters)
+		svc.captureLock.Unlock()
+		if count == 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("waiter did not register")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	cancel()
+	if err := <-canceled; !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v", err)
+	}
+	release()
+	next, err := svc.lockCapture(context.Background(), "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next()
+	svc.captureLock.Lock()
+	defer svc.captureLock.Unlock()
+	if len(svc.captures) != 0 {
+		t.Fatalf("capture gates leaked: %v", svc.captures)
+	}
+}
+
+func TestDigestCaptureLimits(t *testing.T) {
+	svc := newTestService(openTestRepository(t), openTestRepository(t), &fakeModelEngine{}, 1)
+	svc.captureSlots <- struct{}{}
+	svc.captureSlots <- struct{}{}
+	request := httptest.NewRequest("POST", "/digest", strings.NewReader(`{"session_id":"s","source":"codex","transcript_path":"missing"}`))
+	response := httptest.NewRecorder()
+	svc.handleDigest(response, request)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("capture limit status=%d", response.Code)
+	}
+	c := conversation.Conversation{ID: "id", SessionID: "s", Origin: "x", ContentHash: "h", SourceTime: time.Now(), Messages: []conversation.Message{{Role: "user", Text: strings.Repeat("x", conversation.MaxSnapshotBytes)}}}
+	if err := svc.EnqueueConversation(c); err == nil {
+		t.Fatal("oversized snapshot accepted")
 	}
 }

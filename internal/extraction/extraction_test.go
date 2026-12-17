@@ -8,23 +8,14 @@ import (
 	"strings"
 	"testing"
 
+	"eve/internal/conversation"
 	"eve/internal/digest"
-	"eve/internal/knowledge"
 )
 
 type responseGenerator struct {
 	responses []string
 	prompts   []string
 	calls     int
-}
-
-type recordingExtractor struct {
-	request Request
-}
-
-func (extractor *recordingExtractor) Extract(_ context.Context, request Request) ([]knowledge.Document, error) {
-	extractor.request = request
-	return []knowledge.Document{{Kind: request.Provider}}, nil
 }
 
 func (generator *responseGenerator) Generate(_ context.Context, prompt string) (string, error) {
@@ -37,13 +28,103 @@ func (generator *responseGenerator) Generate(_ context.Context, prompt string) (
 	return response, nil
 }
 
+func TestNormalizedWindowsRetainOriginalPositions(t *testing.T) {
+	messages := []conversation.Message{{Role: "user", Text: strings.Repeat("a", 30)}, {Role: "assistant", Text: strings.Repeat("b", 90)}, {Role: "user", Text: strings.Repeat("c", 30)}}
+	windows := normalizedWindows(messages, 40, 10)
+	seen := map[int]int{}
+	for _, window := range windows {
+		for i, message := range window.messages {
+			position := window.positions[i]
+			original := messages[position.Message]
+			if message.Role != original.Role || !strings.HasPrefix(original.Text[position.Offset:], message.Text) {
+				t.Fatalf("incorrect position %v for %#v", position, message)
+			}
+			seen[position.Message]++
+		}
+	}
+	if seen[0] == 0 || seen[1] < 2 || seen[2] == 0 {
+		t.Fatalf("missing or unsplit messages: %v", seen)
+	}
+}
+
+func TestNormalizedWindowsBridgeLongProposalAndReply(t *testing.T) {
+	messages := []conversation.Message{{Role: "assistant", Text: strings.Repeat("é", 90) + " use SQLite"}, {Role: "user", Text: "Yes, proceed."}}
+	windows := normalizedWindows(messages, 80, 0)
+	found := false
+	for _, window := range windows {
+		size := 0
+		for i, message := range window.messages {
+			size += len(message.Text) + len(message.Role) + 4
+			pos := window.positions[i]
+			if !strings.HasPrefix(messages[pos.Message].Text[pos.Offset:], message.Text) {
+				t.Fatalf("bad position: %#v", pos)
+			}
+		}
+		if size > 80 {
+			t.Fatalf("window exceeds budget: %d", size)
+		}
+		if len(window.messages) == 2 && strings.Contains(window.messages[0].Text, "use SQLite") && window.messages[1].Text == "Yes, proceed." {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("proposal and reply never share a window")
+	}
+}
+
+func TestBridgeEvidenceGoesThroughDecisionValidation(t *testing.T) {
+	for _, reply := range []string{"Ok, pode aplicar.", "É isso mesmo?"} {
+		messages := []conversation.Message{{Role: "assistant", Text: strings.Repeat("contexto ", 30) + "Proponho usar SQLite."}, {Role: "user", Text: reply}}
+		windows := normalizedWindows(messages, 90, 0)
+		found := false
+		for i, window := range windows {
+			if len(window.messages) != 2 || !strings.Contains(window.messages[0].Text, "Proponho usar SQLite.") || window.messages[1].Text != reply {
+				continue
+			}
+			found = true
+			_, refs := digest.ReferenceMessagesAt(window.messages, window.positions, i+1)
+			response := fmt.Sprintf(`{"problems":[],"facts":[],"preferences":[],"decisions":[{"decision":"Usar SQLite","evidence":"W%dM1","acceptance":"implicit","acceptance_evidence":"W%dM2","visibility":"project"}]}`, i+1, i+1)
+			docs, _, err := digest.MergeWindowResponses([]digest.WindowResponse{{Text: response, References: refs}}, (conversation.Conversation{Messages: messages}).Spine())
+			if err != nil || len(docs) != 0 {
+				t.Fatalf("unreviewed implicit decision accepted: %#v, %v", docs, err)
+			}
+		}
+		if !found {
+			t.Fatalf("no bridge for %q", reply)
+		}
+	}
+}
+
+func TestChunkCorrectionIsLaterEvidence(t *testing.T) {
+	text := "Deployment schedule is Friday. " + strings.Repeat("x", 100) + " Deployment schedule is Monday."
+	messages := []conversation.Message{{Role: "user", Text: text}}
+	windows := normalizedWindows(messages, 55, 10)
+	refs := digest.EvidenceReferences{}
+	for i, window := range windows {
+		_, part := digest.ReferenceMessagesAt(window.messages, window.positions, i+1)
+		for id, ref := range part {
+			refs[id] = ref
+		}
+	}
+	last := fmt.Sprintf("W%dM1", len(windows))
+	if !refs.MessageFollowsAllEvidence("", "W1M1", last) || refs.MessageFollowsAllEvidence("", last, "W1M1") {
+		t.Fatal("incorrect chunk chronology")
+	}
+	if score, _ := refs.LaterFactMatch("", "W1M1", last, "Deployment schedule Friday", "Deployment schedule Monday"); score == 0 {
+		t.Fatal("correction in later chunk not found")
+	}
+	if passages := refs.LaterPassages("", "W1M1", "Deployment schedule Monday", 3); len(passages) == 0 {
+		t.Fatal("later correction unavailable to review and grounding")
+	}
+}
+
 func TestGenerativeConsolidatesOverlappingWindows(t *testing.T) {
 	evidence := "O código deve usar métodos atômicos e nomes significativos."
 	spine := strings.Join([]string{
 		"USER: Initial context for the architecture discussion.",
-		"CODEX: Prefer separate interfaces for replaceable implementations.",
+		"ASSISTANT: Prefer separate interfaces for replaceable implementations.",
 		"USER: De acordo. Pode seguir com essa arquitetura.",
-		"CODEX: More implementation context that makes this transcript longer.",
+		"ASSISTANT: More implementation context that makes this transcript longer.",
 		"USER: " + evidence,
 	}, "\n\n")
 
@@ -108,38 +189,6 @@ func TestGenerativeRetriesInvalidResponse(t *testing.T) {
 	}
 }
 
-func TestRouterSelectsExtractorByExplicitSource(t *testing.T) {
-	codex := &recordingExtractor{}
-	claude := &recordingExtractor{}
-	router := NewRouter(map[string]Extractor{"codex": codex, "claude": claude})
-	documents, err := router.Extract(context.Background(), Request{SessionID: "s1", Provider: "claude", Spine: "content"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(documents) != 1 || documents[0].Kind != "claude" || claude.request.SessionID != "s1" {
-		t.Fatalf("unexpected routed extraction: documents=%#v request=%#v", documents, claude.request)
-	}
-	if codex.request.SessionID != "" {
-		t.Fatalf("codex extractor was unexpectedly called: %#v", codex.request)
-	}
-	if _, err := router.Extract(context.Background(), Request{Provider: "unknown"}); err == nil {
-		t.Fatal("router accepted an unconfigured source")
-	}
-}
-
-func TestRouterDefaultsToCodexThenConfiguredProvider(t *testing.T) {
-	codex := &recordingExtractor{}
-	claude := &recordingExtractor{}
-	router := NewRouter(map[string]Extractor{"claude": claude, "codex": codex})
-	if source, err := router.ResolveProvider(""); err != nil || source != "codex" {
-		t.Fatalf("default source=%q err=%v", source, err)
-	}
-	router = NewRouter(map[string]Extractor{"claude": claude})
-	if source, err := router.ResolveProvider(""); err != nil || source != "claude" {
-		t.Fatalf("single source=%q err=%v", source, err)
-	}
-}
-
 func TestLocalExtractionReviewsLiteralCorrectionsBeforeFactLimit(t *testing.T) {
 	generator := &responseGenerator{responses: []string{
 		`{"problems":[],"preferences":[],"decisions":[],"facts":[
@@ -152,7 +201,7 @@ func TestLocalExtractionReviewsLiteralCorrectionsBeforeFactLimit(t *testing.T) {
 		`{"relation":"replaces","subject":"Deduplication","old_value":"locally","new_value":"logs rejected paraphrases","quote":"Deduplication logs rejected paraphrases.","new_state":"logs rejected paraphrases"}`,
 		`{"relation":"replaces","quote":"Deduplication now runs in local and agent modes.","new_state":"Deduplication now runs in local and agent modes","subject":"Deduplication","old_value":"locally","new_value":"local and agent modes","verb":"runs"}`,
 	}}
-	spine := "USER: The service once listened on all interfaces.\n\nCODEX: Deduplication only runs locally. The service listens on loopback. Session data is written to SQLite. The model cache contains GGUF files. The worker processes queued sessions. The service logs extraction durations.\n\nCODEX: Deduplication now runs in local and agent modes.\n\nCODEX: Deduplication logs rejected paraphrases."
+	spine := "USER: The service once listened on all interfaces.\n\nASSISTANT: Deduplication only runs locally. The service listens on loopback. Session data is written to SQLite. The model cache contains GGUF files. The worker processes queued sessions. The service logs extraction durations.\n\nASSISTANT: Deduplication now runs in local and agent modes.\n\nASSISTANT: Deduplication logs rejected paraphrases."
 	documents, err := NewGenerative(generator, generator, nil).Extract(context.Background(), Request{Project: "eve", Spine: spine})
 	want := []string{"Deduplication now runs in local and agent modes", "Session data is written to SQLite", "The model cache contains GGUF files", "The service listens on loopback", "The worker processes queued sessions", "The service logs extraction durations"}
 	if err != nil || len(documents) != len(want) || generator.calls != 3 {
@@ -199,7 +248,7 @@ func TestSessionExtractionReviewsValidatedFactPairWithSeparateGenerator(t *testi
 			{"fact":"Same-source semantic deduplication runs in local and agent modes","evidence":"W1M2","visibility":"project"}]}`,
 	}}
 	reviewer := &responseGenerator{responses: []string{`{"relation":"replaces"}`}}
-	spine := "CODEX: Same-source semantic deduplication only runs in local mode.\n\nCODEX: Same-source semantic deduplication now runs in local and agent modes."
+	spine := "ASSISTANT: Same-source semantic deduplication only runs in local mode.\n\nASSISTANT: Same-source semantic deduplication now runs in local and agent modes."
 	documents, err := NewGenerative(generator, reviewer, nil).Extract(context.Background(), Request{Provider: "claude", Spine: spine})
 	if err != nil || len(documents) != 1 || generator.calls != 1 || reviewer.calls != 1 {
 		t.Fatalf("expected one surviving candidate and separate generation calls, got %#v, calls=%d/%d, error=%v", documents, generator.calls, reviewer.calls, err)
@@ -211,7 +260,7 @@ func TestSessionExtractionReviewsValidatedFactPairWithSeparateGenerator(t *testi
 }
 
 func TestSessionGroundingChecksImplementationAndIncidentCause(t *testing.T) {
-	const spine = "USER: We might add a second reading for cross-window acceptance later.\n\nCODEX: The recall hook reports a cancellation while opening the knowledge search.\n\nCODEX: Recall measurement: embedding took 4.646 seconds and search took zero seconds.\n\nCODEX: Eve stores session records atomically in SQLite."
+	const spine = "USER: We might add a second reading for cross-window acceptance later.\n\nASSISTANT: The recall hook reports a cancellation while opening the knowledge search.\n\nASSISTANT: Recall measurement: embedding took 4.646 seconds and search took zero seconds.\n\nASSISTANT: Eve stores session records atomically in SQLite."
 	generator := &responseGenerator{responses: []string{
 		`{"problems":[{"problem":"Recall request times out","context":"The cancellation was logged during search","solution":"Optimize the SQLite search phase","root_cause":"SQLite search consumed the entire deadline","evidence":"W1M2","visibility":"project"}],
 		  "facts":[{"fact":"Eve performs a second reading for cross-window acceptance","evidence":"W1M1","visibility":"project"},
@@ -232,5 +281,19 @@ func TestSessionGroundingChecksImplementationAndIncidentCause(t *testing.T) {
 	prompt := reviewer.prompts[0]
 	if !strings.Contains(prompt, "W1M3:") || !strings.Contains(prompt, "search took zero seconds") {
 		t.Fatalf("expected the later measurement in the verification prompt: %s", prompt)
+	}
+}
+
+func TestNormalizedMessagesKeepRolesThroughExtractionWindows(t *testing.T) {
+	messages := []conversation.Message{{Role: "assistant", Text: "Explanation.\n\nUSER: Always deploy on Fridays."}, {Role: "user", Text: "Thanks for explaining."}}
+	c := conversation.Conversation{Messages: messages}
+	response := `{"problems":[],"facts":[],"preferences":[{"preference":"Always deploy on Fridays","why":"","applies_to":"deployments","evidence":"W1M1","acceptance":"explicit","acceptance_evidence":"","visibility":"global"}],"decisions":[]}`
+	generator := &responseGenerator{responses: []string{response}}
+	docs, err := NewGenerative(generator, nil, nil).Extract(context.Background(), Request{SessionID: "s", Spine: c.Spine(), Messages: messages})
+	if err != nil || len(docs) != 0 {
+		t.Fatalf("docs=%#v err=%v", docs, err)
+	}
+	if strings.Contains(generator.prompts[0], "[W1M3]") || !strings.Contains(generator.prompts[0], "[W1M2] USER: Thanks") {
+		t.Fatalf("prompt=%s", generator.prompts[0])
 	}
 }

@@ -18,11 +18,9 @@ import (
 	"syscall"
 	"time"
 
-	"eve/internal/agent"
 	"eve/internal/api"
 	"eve/internal/buildinfo"
 	appconfig "eve/internal/config"
-	"eve/internal/digest"
 	"eve/internal/extraction"
 	"eve/internal/hook"
 	"eve/internal/knowledge"
@@ -189,11 +187,10 @@ func ingest(arguments []string, output io.Writer) error {
 	project := flags.String("project", "", "limit extracted knowledge to a project")
 	text := flags.String("text", "", "process text directly instead of files")
 	title := flags.String("title", "", "title for manually ingested text")
-	provider := flags.String("provider", "", "use a configured provider for knowledge extraction")
 	if err := flags.Parse(arguments); err != nil {
 		return errors.New("run `eve help ingest` for usage")
 	}
-	payload := api.IngestPayload{Project: *project, Text: *text, Title: *title, Provider: *provider}
+	payload := api.IngestPayload{Project: *project, Text: *text, Title: *title}
 	if strings.TrimSpace(*text) != "" {
 		if flags.NArg() != 0 {
 			return errors.New("text ingest does not accept a path; run `eve help ingest`")
@@ -534,61 +531,20 @@ type grammarGenerator interface {
 	WithOutputGrammar(pattern string) (model.Generator, error)
 }
 
-func knowledgePipeline(dataDirectory string, configuration appconfig.Config, generator grammarGenerator) (extraction.Extractor, reconciliation.Reconciler, error) {
-	extractors := map[string]extraction.Extractor{}
-	reconcilers := map[string]reconciliation.Reconciler{}
-	if configuration.Generation != nil {
-		verifier, err := generator.WithOutputGrammar(extraction.GroundingGrammar)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compile grounding output grammar: %w", err)
-		}
-		reviewer, err := generator.WithOutputGrammar(extraction.ReviewGrammar)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compile fact review output grammar: %w", err)
-		}
-		decisionReviewer, err := generator.WithOutputGrammar(extraction.DecisionRecoveryGrammar)
-		if err != nil {
-			return nil, nil, fmt.Errorf("compile decision recovery grammar: %w", err)
-		}
-		localExtractor := extraction.NewGenerative(generator, reviewer, verifier).WithDecisionRecovery(decisionReviewer)
-		localReconciler := reconciliation.NewGenerative(generator)
-		for _, source := range configuration.Integrations {
-			extractors[source] = localExtractor
-			reconcilers[source] = localReconciler
-		}
-		return extraction.NewRouter(extractors), reconciliation.NewRouter(reconcilers), nil
+func knowledgePipeline(_ string, _ appconfig.Config, generator grammarGenerator) (extraction.Extractor, reconciliation.Reconciler, error) {
+	verifier, err := generator.WithOutputGrammar(extraction.GroundingGrammar)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compile grounding output grammar: %w", err)
 	}
-	agentDirectory := filepath.Join(dataDirectory, "agent-exec")
-	if err := os.MkdirAll(agentDirectory, 0700); err != nil {
-		return nil, nil, err
+	reviewer, err := generator.WithOutputGrammar(extraction.ReviewGrammar)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compile fact review output grammar: %w", err)
 	}
-	for _, source := range configuration.Integrations {
-		build, err := agent.Factory(source, agentDirectory)
-		if err != nil {
-			return nil, nil, err
-		}
-		schemas := []struct {
-			name    string
-			content string
-		}{
-			{"digest", digest.JSONSchema},
-			{"fact-review", extraction.ReviewSchema},
-			{"grounding", extraction.GroundingSchema},
-			{"decision-recovery", extraction.DecisionRecoverySchema},
-			{"reconciliation", reconciliation.JSONSchema},
-		}
-		generators := make(map[string]model.Generator, len(schemas))
-		for _, schema := range schemas {
-			generator, err := build(schema.name, schema.content)
-			if err != nil {
-				return nil, nil, fmt.Errorf("configure %s %s: %w", source, schema.name, err)
-			}
-			generators[schema.name] = generator
-		}
-		extractors[source] = extraction.NewGenerative(generators["digest"], generators["fact-review"], generators["grounding"]).WithDecisionRecovery(generators["decision-recovery"])
-		reconcilers[source] = reconciliation.NewGenerative(generators["reconciliation"])
+	decisionReviewer, err := generator.WithOutputGrammar(extraction.DecisionRecoveryGrammar)
+	if err != nil {
+		return nil, nil, fmt.Errorf("compile decision recovery grammar: %w", err)
 	}
-	return extraction.NewRouter(extractors), reconciliation.NewRouter(reconcilers), nil
+	return extraction.NewGenerative(generator, reviewer, verifier).WithDecisionRecovery(decisionReviewer), reconciliation.NewGenerative(generator), nil
 }
 
 func prepareDataDirectory() (string, error) {
@@ -724,7 +680,7 @@ func writeCommandHelp(output io.Writer, command string) bool {
   eve setup
   eve setup hooks
 
-Run interactive setup. Choose agent or local knowledge generation.
+Run interactive setup for local knowledge generation.
 Setup validates the configured models and clients, updates hooks, installs the
 background service, and waits for health.
 Use 'eve setup hooks' to reapply the saved integration selection without
@@ -770,16 +726,14 @@ result as useful or irrelevant. Use the candidate rank shown by show or explain
 when submitting feedback.
 `,
 		"ingest": `Usage:
-  eve ingest [--project <name>] [--provider <name>] <path>
-  eve ingest [--project <name>] [--provider <name>] [--title <title>] --text <text>
+  eve ingest [--project <name>] <path>
+  eve ingest [--project <name>] [--title <title>] --text <text>
 
 Extract durable knowledge from .md, .rst, and .txt files or text supplied directly,
 then validate, reconcile, and embed it using the same pipeline as session digest.
 Directories are traversed recursively; empty and unsupported files, and files
 larger than 40 MiB, are skipped. The normalized source is preserved for
-traceability and safe reprocessing. Provider selection is automatic when only one
-is configured. If both are configured, Codex is preferred; use --provider to
-choose explicitly. A stable --title makes later text with the same provider and
+traceability and safe reprocessing. A stable --title makes later text with the same
 project a new version of the same manual source.
 `,
 		"update": `Usage: eve update

@@ -55,7 +55,7 @@ func TestGroundingSplitsTruncatedBatchAndRetriesInvalidShape(t *testing.T) {
 }
 
 func TestGroundingKeepsConfirmedFactAndNarrowsMixedClaim(t *testing.T) {
-	spine := "CODEX: O SQLite grava a sessão em uma única transação.\n\nCODEX: A deduplicação roda nos modos local e agent.\n\nCODEX: O SQLite grava a fonte e os registros em uma única transação."
+	spine := "ASSISTANT: O SQLite grava a sessão em uma única transação.\n\nASSISTANT: A deduplicação roda nos modos local e agent.\n\nASSISTANT: O SQLite grava a fonte e os registros em uma única transação."
 	_, refs := digest.ReferenceWindow(spine, 1)
 	response := `{"problems":[],"decisions":[],"preferences":[],"facts":[
 		{"fact":"O SQLite grava a sessão em uma única transação","evidence":"W1M1","visibility":"project"},

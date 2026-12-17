@@ -67,7 +67,8 @@ func Default() Config {
 	for _, definition := range definitions {
 		integrations = append(integrations, definition.Name)
 	}
-	return Config{Version: CurrentVersion, Embedding: DefaultEmbeddingConfig(), Integrations: integrations}
+	generation := DefaultGenerationConfig()
+	return Config{Version: CurrentVersion, Embedding: DefaultEmbeddingConfig(), Integrations: integrations, Generation: &generation}
 }
 
 func DefaultEmbeddingConfig() EmbeddingConfig {
@@ -187,7 +188,10 @@ func (value Config) Validate() error {
 	if err := value.Embedding.Validate(); err != nil {
 		return err
 	}
-	if value.Generation != nil {
+	if value.Generation == nil {
+		return errors.New("local generation model is required")
+	}
+	{
 		if err := validateGGUF(value.Generation.URI, value.Generation.SHA256); err != nil {
 			return fmt.Errorf("local generation model: %w", err)
 		}

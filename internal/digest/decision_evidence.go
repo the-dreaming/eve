@@ -77,7 +77,7 @@ func decisionClauses(message string) []string {
 // only when it states the entire decision without relying on context.
 func (references EvidenceReferences) ExactMixedDecisionDirective(id, decision string) string {
 	message := references[id]
-	if message.role != "USER" {
+	if message.role != "USER" || message.partial {
 		return ""
 	}
 	var directive string

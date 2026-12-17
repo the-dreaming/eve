@@ -1,6 +1,6 @@
 # Eve
 
-A local knowledge base for Claude Code and Codex. A Go service keeps the embedding model loaded; hooks make short calls to the service to load bounded project context when a session starts, retrieve context before a prompt, and digest the session when it ends. Session extraction can run through the agent that created the transcript or through a local GGUF model.
+A local knowledge base for Claude Code and Codex. A Go service keeps the embedding model loaded; hooks make short calls to the service to load bounded project context when a session starts, retrieve context before a prompt, and digest the session when it ends. Extraction and reconciliation use a local GGUF model.
 
 **Reference:** Eve is the first woman of humanity and an immortal resident of the Dreaming. She acts as a keeper of stories and lives as a recluse in a cave within Morpheus's realm. Surrounded by ravens, she spends her time telling dark tales and safeguarding ancient memories inside her cave.
 
@@ -8,7 +8,7 @@ A local knowledge base for Claude Code and Codex. A Go service keeps the embeddi
 
 Release binaries support macOS and Linux on amd64 and arm64. Linux requires the system libffi runtime (for example, `libffi8` on Ubuntu). Install and authenticate at least one supported agent CLI—Codex or Claude Code—before running setup. The selected CLI must be in `~/.local/bin` or on the background service's `PATH`, not only on an interactive shell-specific path. Linux requires a working systemd user session because Eve runs as a user service.
 
-Setup needs internet access to download the default embedding model (about 639 MB). Extraction and reconciliation invoke the selected agent CLI, so any network access, processing, and retention by its configured provider follow that provider's settings and policies.
+Setup needs internet access to download the default embedding model (about 639 MB) and generation model (4.28 GB). Extraction and reconciliation run locally.
 
 ## Install
 
@@ -72,7 +72,7 @@ eve recalls feedback <recall-id> <candidate-rank> useful
 eve ingest ~/Documents/Knowledge
 eve ingest --project eve ./docs
 eve ingest --text "Production uses PostgreSQL 17."
-eve ingest --provider claude --text "Production uses PostgreSQL 17."
+eve ingest --text "Production uses PostgreSQL 17."
 ```
 
 `setup` is interactive. It suggests the default embedding model, lets you enter another GGUF model URI, and lets you select Codex, Claude Code, or both. It verifies the selected CLI executables, validates the configured models, saves the configuration, reconciles the selected hooks, registers a user-level service (LaunchAgent on macOS, systemd on Linux, or a logon task on Windows), and waits until the service reports healthy. The service listens only on `127.0.0.1` and protects its API with a local token.
@@ -87,9 +87,9 @@ eve ingest --provider claude --text "Production uses PostgreSQL 17."
 
 Prompt-hook recalls are recorded locally with their session, prompt, candidate memory snapshots, ranking scores, selection status, and relevance cutoffs. `recalls list` shows the history, `recalls show <recall-id>` shows the injected memories, and `recalls explain <recall-id>` includes selected, already-present, eligible, and cut candidates. Use the labeled candidate rank from `show` or `explain` with `recalls feedback <recall-id> <candidate-rank> useful|irrelevant`; the injected position is shown separately and is not the feedback identifier. Candidates omitted from the prompt cannot receive feedback. CLI searches are not recorded as injected prompt context. All recall audit commands support `--json`.
 
-For knowledge generation, choose `agent` or `local` in `eve setup`. The local option suggests `qwen3:4b-instruct-2507-q8_0` and accepts another instruct GGUF model URI (`hf://` or `https://`) with a compatible chat template and a 32,768-token context. Eve downloads and verifies the model using the same `llama.cpp` runtime and model cache as embeddings. The default GGUF download is 4.28 GB. Local mode runs extraction and reconciliation for both selected clients and for manual ingestion. Existing configurations default to agent generation. [Default GGUF on Hugging Face](https://huggingface.co/ggml-org/Qwen3-4B-Instruct-2507-Q8_0-GGUF/blob/main/qwen3-4b-instruct-2507-q8_0.gguf)
+For knowledge generation, `eve setup` suggests `qwen3:4b-instruct-2507-q8_0` and accepts another instruct GGUF model URI (`hf://` or `https://`) with a compatible chat template and a 32,768-token context. Eve downloads and verifies the model using the same `llama.cpp` runtime and model cache as embeddings. The default GGUF download is 4.28 GB. Local generation runs extraction and reconciliation for both selected clients and for manual ingestion. [Default GGUF on Hugging Face](https://huggingface.co/ggml-org/Qwen3-4B-Instruct-2507-Q8_0-GGUF/blob/main/qwen3-4b-instruct-2507-q8_0.gguf)
 
-To tune local generation, select `local` in `eve setup` and enter values after the generation model URI. Press Enter to keep the displayed values. If you edit these fields directly in the `generation` object in `config.json`, restart the service to apply them.
+To tune local generation, enter values after the generation model URI. Press Enter to keep the displayed values. If you edit these fields directly in the `generation` object in `config.json`, restart the service to apply them.
 
 | Field | Effect |
 | --- | --- |
@@ -110,7 +110,15 @@ The integration selection is the desired state. Running `setup` again adds hooks
 
 `SessionStart` loads up to six of the newest active project-scoped memories, bounded to 6,000 characters, without starting the embedding model. Global memories and memories from other projects are not included in this base context. `UserPromptSubmit` remains responsible for semantic and lexical recall specific to each prompt, but omits exact records already injected during the same session. The audit marks them as `already_present`. `PreCompact` clears the session's injected-record set so relevant knowledge can be recalled again after context compaction.
 
-`ingest` processes a supported file or recursively traverses a directory for `.md`, `.rst`, and `.txt` files as global knowledge by default. Hidden and ignored files are not treated specially; empty files, unsupported extensions, and files larger than 40 MiB are skipped. It can also process a phrase or note directly with `--text`. A stable `--title` identifies a manual source: changed text with the same title, provider, and project creates a new source version and retires that source's earlier extracted records. Without `--title`, different text creates a separate source. Pass `--project <name>` to restrict extracted knowledge to that project. Files, manual text, and session digests all use the same extraction, evidence validation, reconciliation, embedding, and persistence pipeline. When both integrations are configured, ingest prefers Codex; `--provider codex|claude` selects one explicitly. `eve uninstall` removes the executable, service startup registration, and Eve hooks from both clients while preserving the database, downloaded models, logs, and unrelated hook configuration. Pass `--purge` to remove all local Eve data too.
+`ingest` processes a supported file or recursively traverses a directory for `.md`, `.rst`, and `.txt` files as global knowledge by default. Hidden and ignored files are not treated specially; empty files, unsupported extensions, and files larger than 40 MiB are skipped. It can also process a phrase or note directly with `--text`. A stable `--title` identifies a manual source: changed text with the same title and project creates a new source version and retires that source's earlier extracted records. Without `--title`, different text creates a separate source. Pass `--project <name>` to restrict extracted knowledge to that project. Files, manual text, and session digests all use the same extraction, evidence validation, reconciliation, embedding, and persistence pipeline. `eve uninstall` removes the executable, service startup registration, and Eve hooks from both clients while preserving the database, downloaded models, logs, and unrelated hook configuration. Pass `--purge` to remove all local Eve data too.
+
+### Integration boundaries
+
+Codex transcript normalization preserves repeated messages, including potentially duplicated event and response representations: their identifiers are not known to provide a reliable shared message namespace. Tool-only rows do not contribute to source chronology. Extraction can recover a decision from a partial proposal only after reviewing the complete proposal and reply within a bounded input and grounding the result. Brief acknowledgments can be recovered through that review, but questions, explicit alternatives and oversized context are conservatively excluded, so valid acceptances can still be missed. When grounding is enabled, records whose complete evidence exceeds its input budget are rejected rather than retained unverified.
+
+Runtime context filtering removes only complete recognized wrappers at the beginning of a user message, including Codex AGENTS.md headings. Tags elsewhere and incomplete wrappers are preserved. A literal message that starts with a complete standalone wrapper is indistinguishable from injected context and may be removed; injected context elsewhere is preserved.
+
+The service exposes structured `Bootstrap` and `Recall` results and a `ResetContext` operation. Callers supply a `service.ContextRequest` and an explicit `RecallPolicy`; the HTTP adapter selects the existing CLI or hook policy for compatibility and formats the response. A truncated bootstrap entry carries its identity and bounded title and content fields with a partial indicator; truncated records are not marked as fully injected. A future integration can also supply a `conversation.Conversation` snapshot through `EnqueueConversation`. The caller supplies a stable conversation ID, source session ID, origin, content hash, project and source chronology, plus user/assistant messages with timestamps where available. Conversation IDs key deduplication and source versions independently of the source session, which remains provenance and is used for session inspection and forgetting. The queue owns a copy of the snapshot. Claude and Codex transcripts are read and normalized on the service side before enqueueing; the worker does not reopen them. Capture accepts regular files only, streams and hashes at most 128 MiB of raw transcript with an 8 MiB per-line limit, and allows at most two concurrent reads. Captures for the same provider session are serialized through enqueueing; normalized snapshots are limited to 8 MiB each and the default queue holds 32. The single worker processes snapshots in enqueue order; future integrations must serialize capture and enqueue for each conversation and submit versions in their intended order. Edits, truncation and reordered messages are supported; timestamps do not determine version order. Capture and queue failures are logged and returned to the hook. Digest hooks allow ten seconds for the request and report transport failures; a timeout leaves the queue outcome uncertain. The in-memory queue does not guarantee delivery across service restarts. Hook-specific output stays in `internal/hook`.
 
 ## Models and local data
 
@@ -120,9 +128,9 @@ By default, setup downloads the following embedding GGUF model to the applicatio
 
 Setup recommends this model as its default preset. A custom `hf://` or `https://` GGUF URI can be entered instead. Eve verifies that the file is GGUF, loads it in embedding mode, generates test vectors, and checks their dimensions and numeric values before saving the choice. The known Qwen preset uses its published SHA-256, `last` pooling, and its retrieval query instruction. For a custom model, Eve uses the pooling declared by the model, applies no query instruction, and pins the downloaded file's SHA-256 for subsequent starts.
 
-Qwen3-Embedding supports more than 100 languages. Eve uses an English retrieval instruction for queries and requires `last` pooling, as specified by the official GGUF. Its weights, the SQLite database, embeddings, and recall processing stay local. In agent mode, extraction sends normalized source text to the selected Codex or Claude CLI, and reconciliation also sends relevant newly extracted and existing knowledge. Codex sources are processed with `codex exec`; Claude sources are processed with `claude -p`. Eve restricts agent tools and disables hooks, workspace writes, and agent-session persistence. Codex uses short extraction instructions and disables unnecessary CLI features. The configured provider's processing and data policies still apply. Both generation modes process sessions in overlapping windows, validate message references per window, and merge the candidates in Go. Eve reviews conflicting facts using later evidence and sends all surviving session candidates to embedding and reconciliation. After extraction, the configured generator reconciles semantically close records from earlier sources. Confirmed newer states supersede older ones, while ambiguous or complementary records remain active. Superseded records are retained for audit but excluded from recall.
+Qwen3-Embedding supports more than 100 languages. Eve uses an English retrieval instruction for queries and requires `last` pooling, as specified by the official GGUF. Its weights, the SQLite database, embeddings, and recall processing stay local. Sessions are processed locally in overlapping windows, with message references validated per window and candidates merged in Go. Eve reviews conflicting facts using later evidence and sends all surviving session candidates to embedding and reconciliation. After extraction, the configured generator reconciles semantically close records from earlier sources. Confirmed newer states supersede older ones, while ambiguous or complementary records remain active. Superseded records are retained for audit but excluded from recall.
 
-Eve preserves each normalized source version in the same SQLite database: the clean conversational spine for a session, the text of a supported file, or text supplied manually. Extracted memories reference their source version. Reprocessing unchanged content is idempotent; changed content creates a new source version and retires the previous derived memories without deleting either the previous source or its extracted records. Raw sources are never included directly in search results.
+Eve preserves each normalized source version in the same SQLite database: the normalized messages with explicit roles, boundaries and timestamps for a session, the text of a supported file, or text supplied manually. Extracted memories reference their source version. Reprocessing unchanged content is idempotent; accepted changes create a new source version and retire the previous derived memories without deleting either the previous source or its extracted records. Raw sources are never included directly in search results.
 
 SQLite is created as `memory.sqlite` in Eve's application data directory:
 
@@ -138,7 +146,7 @@ The saved setup choices are stored as `config.json` in the platform data directo
 SessionStart     -> provider hook -> bounded active project context -> session
 UserPromptSubmit -> provider hook -> local embeddings + hybrid search -> context + SQLite recall audit
 PreCompact       -> provider hook -> clear session deduplication state
-SessionEnd       -> provider hook -> digestion queue -> preserve source -> extraction -> embedding -> reconciliation -> SQLite
+SessionEnd       -> provider hook -> transcript snapshot and normalization -> digestion queue -> preserve source -> extraction -> embedding -> reconciliation -> SQLite
 ingest           -> file or text -> preserve source -> extraction -> embedding -> reconciliation -> SQLite
 ```
 
@@ -152,7 +160,9 @@ internal/reconciliation   replaceable cross-source knowledge reconciliation
 internal/knowledge        persistence contract and domain types
 internal/storage/sqlite   SQLite adapter and schema
 internal/model            generation and embedding contracts, plus llama.cpp
-internal/digest           transcript parsing and extraction validation
+internal/transcript       provider transcript capture and normalization
+internal/conversation     client-independent conversation contract
+internal/digest           extraction validation
 internal/retrieval        similarity, lexical matching and ranking
 internal/service          application and HTTP service
 internal/hook             Codex and Claude hook integration
@@ -160,6 +170,6 @@ internal/platform         operating-system integration
 internal/settings         process-level constants
 ```
 
-Generation, embedding, extraction, reconciliation and retrieval are injected independently. The default composition routes sources to generators backed by the configured Codex or Claude CLI. In local mode, the shared llama.cpp runtime provides embeddings and knowledge generation. Alternative generators, embedders, extractors, reconcilers, or database-native retrievers can replace one capability without implementing the others. Extracted records are classified as global or project-scoped. Reconciliation compares only compatible records in the same scope and project, uses source chronology rather than processing order, and commits source preservation, derived records, and supersession links atomically. Recall combines global knowledge with knowledge belonging to the current working-directory project, excludes other projects, and ignores superseded records and preserved raw sources.
+Generation, embedding, extraction, reconciliation and retrieval are injected independently. The shared llama.cpp runtime provides embeddings and knowledge generation regardless of source. Alternative generators, embedders, extractors, reconcilers, or database-native retrievers can replace one capability without implementing the others. Extracted records are classified as global or project-scoped. Reconciliation compares only compatible records in the same scope and project, uses source chronology rather than processing order, and commits source preservation, derived records, and supersession links atomically. Recall combines global knowledge with knowledge belonging to the current working-directory project, excludes other projects, and ignores superseded records and preserved raw sources.
 
 The default retriever combines semantic similarity with field-aware BM25, gives titles more lexical weight, applies a small current-project boost, drops candidates that fall materially below the best result, and uses MMR to avoid redundant context. It may return fewer than four records when the remaining candidates are weak.

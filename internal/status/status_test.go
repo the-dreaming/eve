@@ -2,6 +2,8 @@ package status
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,5 +69,35 @@ func TestVerboseStatusAddsDiagnosticPaths(t *testing.T) {
 	}
 	if strings.Contains(normal.String(), report.ConfigPath) || !strings.Contains(verbose.String(), report.ConfigPath) || !strings.Contains(verbose.String(), report.ServiceAddress) || !strings.Contains(verbose.String(), report.Integrations[0].HookExecutable) {
 		t.Fatalf("normal=%q verbose=%q", normal.String(), verbose.String())
+	}
+}
+
+func TestGenerationCacheAndReadiness(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "models", "nested", "generation.gguf")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("model"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	model := inspectModel(dir, "generation.gguf", "hf://model/generation.gguf", "")
+	if !model.Cached || model.Path != path || model.Size != 5 {
+		t.Fatalf("model=%#v", model)
+	}
+	report := Report{Configured: true, Healthy: true, Service: platform.ServiceState{Registered: true, Running: true}, Model: Model{Cached: true}, GenerationModel: model}
+	if !ready(report) {
+		t.Fatal("expected ready")
+	}
+	report.GenerationModel.Cached = false
+	if ready(report) {
+		t.Fatal("missing generation must not be ready")
+	}
+	var out bytes.Buffer
+	if err := Write(&out, report, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Generation") || !strings.Contains(out.String(), "generation.gguf") {
+		t.Fatal(out.String())
 	}
 }

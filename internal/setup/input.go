@@ -53,34 +53,11 @@ func askConfiguration(input io.Reader, output io.Writer, current appconfig.Confi
 		}
 	}
 	result := appconfig.Config{Version: appconfig.CurrentVersion, Embedding: embedding, Integrations: integrations}
-	result.Generation, err = askGenerationConfig(reader, output, current.Generation)
+	result.Generation, err = askGenerationModel(reader, output, current.Generation)
 	if err != nil {
 		return appconfig.Config{}, err
 	}
 	return result, result.Validate()
-}
-
-func askGenerationConfig(input *bufio.Reader, output io.Writer, current *appconfig.GenerationConfig) (*appconfig.GenerationConfig, error) {
-	mode := "agent"
-	if current != nil {
-		mode = "local"
-	}
-	fmt.Fprintf(output, "\nKnowledge generation (agent or local) [%s]: ", mode)
-	choice, err := readLine(input)
-	if err != nil {
-		return nil, err
-	}
-	if choice != "" {
-		mode = strings.ToLower(choice)
-	}
-	switch mode {
-	case "agent":
-		return nil, nil
-	case "local":
-		return askGenerationModel(input, output, current)
-	default:
-		return nil, fmt.Errorf("unknown knowledge generation mode %q", mode)
-	}
 }
 
 func askGenerationModel(input *bufio.Reader, output io.Writer, current *appconfig.GenerationConfig) (*appconfig.GenerationConfig, error) {

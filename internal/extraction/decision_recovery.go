@@ -35,11 +35,37 @@ func (extractor *Generative) recoverDecisions(ctx context.Context, request Reque
 			continue
 		}
 		var alternatives strings.Builder
+		partialProposals := make(map[string]string)
+		shownUsers := make(map[string]bool)
+		shownProposals := make(map[string]bool)
 		for _, id := range slices.Sorted(maps.Keys(nearby)) {
+			if alternatives.Len()+len(nearby[id])+len(claim)+4096 > partialReviewInputBytes {
+				continue
+			}
 			fmt.Fprintf(&alternatives, "USER %s: %s\n", id, truncateForReview(nearby[id]))
-			if proposalID := references.PrecedingProposal(id); proposalID != "" {
+			shownUsers[id] = true
+			proposalID := references.PrecedingProposal(id)
+			if proposalID == "" {
+				candidate := references.PartialPrecedingProposal(id)
+				proposal, _ := references.Resolve(candidate)
+				lower := strings.ToLower(proposal)
+				if candidate != "" && len(nearby[id]) <= 1600 && alternatives.Len()+len(proposal)+len(claim)+4096 <= partialReviewInputBytes &&
+					!strings.ContainsAny(proposal, "?？") && !strings.Contains(lower, " ou ") && !strings.Contains(lower, " or ") {
+					proposalID = candidate
+					partialProposals[id] = candidate
+				}
+			}
+			if proposalID != "" {
 				proposal, _ := references.Resolve(proposalID)
-				fmt.Fprintf(&alternatives, "Immediately preceding ASSISTANT %s: %s\n", proposalID, truncateForReview(proposal))
+				if partialProposals[id] == "" {
+					proposal = truncateForReview(proposal)
+				}
+				if alternatives.Len()+len(proposal)+len(claim)+4096 <= partialReviewInputBytes {
+					fmt.Fprintf(&alternatives, "Immediately preceding ASSISTANT %s: %s\n", proposalID, proposal)
+					shownProposals[id] = true
+				} else {
+					delete(partialProposals, id)
+				}
 			}
 		}
 		original, _ := references.Resolve(evidenceIDs)
@@ -62,13 +88,23 @@ Nearby USER messages and their preceding assistant messages:
 		}
 		if err != nil {
 			log.Printf("digest %s: decision recovery failed position=%d error=%v", request.SessionID, discard.Position, err)
-		} else if _, found := nearby[result.EvidenceID]; found {
+		} else if shownUsers[result.EvidenceID] {
 			proposalID := ""
-			if result.Acceptance == "implicit" {
+			if result.Acceptance == "implicit" && shownProposals[result.EvidenceID] {
 				proposalID = references.PrecedingProposal(result.EvidenceID)
+				if proposalID == "" {
+					proposalID = partialProposals[result.EvidenceID]
+				}
 			}
 			if result.Acceptance == "explicit" || proposalID != "" {
-				if document, ok := audit.RecoverDecision(discard, result.EvidenceID, proposalID, request.Spine, references); ok {
+				var document knowledge.Document
+				var ok bool
+				if partialProposals[result.EvidenceID] != "" && proposalID == partialProposals[result.EvidenceID] {
+					document, ok = audit.RecoverReviewedPartialDecision(discard, result.EvidenceID, proposalID, request.Spine, references)
+				} else {
+					document, ok = audit.RecoverDecision(discard, result.EvidenceID, proposalID, request.Spine, references)
+				}
+				if ok {
 					document.Metadata["decision_context"] = truncateForReview(original)
 					log.Printf("digest %s: decision evidence recovered position=%d evidence_id=%q acceptance=%s proposal_id=%q", request.SessionID, discard.Position, result.EvidenceID, result.Acceptance, proposalID)
 					documents = append(documents, document)

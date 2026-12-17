@@ -12,6 +12,10 @@ import (
 	"eve/internal/agent"
 )
 
+type hookTarget struct{ Name, Path string }
+
+var hookTargets = []hookTarget{{Name: "codex", Path: ".codex/hooks.json"}, {Name: "claude", Path: ".claude/settings.json"}}
+
 func Setup(executable string) error {
 	definitions := agent.Definitions()
 	enabled := make([]string, 0, len(definitions))
@@ -29,8 +33,8 @@ func Configure(executable string, enabled []string) error {
 	if err != nil {
 		return err
 	}
-	for _, target := range agent.Definitions() {
-		path := filepath.Join(home, target.HookPath)
+	for _, target := range hookTargets {
+		path := filepath.Join(home, target.Path)
 		selected := false
 		for _, source := range enabled {
 			selected = selected || source == target.Name
@@ -58,8 +62,8 @@ func RemoveAll() error {
 	if err != nil {
 		return err
 	}
-	for _, target := range agent.Definitions() {
-		path := filepath.Join(home, target.HookPath)
+	for _, target := range hookTargets {
+		path := filepath.Join(home, target.Path)
 		if err := RemoveConfig(path, target.Name); err != nil {
 			return err
 		}
@@ -82,11 +86,17 @@ func InspectConfiguration(source string) (ConfigurationState, error) {
 	if err != nil {
 		return ConfigurationState{}, err
 	}
-	definition, ok := agent.Lookup(source)
-	if !ok {
+	var hookPath string
+	for _, target := range hookTargets {
+		if target.Name == source {
+			hookPath = target.Path
+			break
+		}
+	}
+	if hookPath == "" {
 		return ConfigurationState{}, fmt.Errorf("unknown hook source %q", source)
 	}
-	path := filepath.Join(home, definition.HookPath)
+	path := filepath.Join(home, hookPath)
 	state := ConfigurationState{Path: path}
 	contents, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -191,8 +201,10 @@ func MergeConfig(path, executable, source string) error {
 	for event, action := range map[string]string{"SessionStart": "bootstrap", "PreCompact": "reset", "UserPromptSubmit": "recall", "SessionEnd": "digest"} {
 		command := strconv.Quote(executable) + " hook " + action + " " + source
 		timeout := 4
-		if event == "SessionEnd" || event == "PreCompact" {
+		if event == "PreCompact" {
 			timeout = 2
+		} else if event == "SessionEnd" {
+			timeout = 12
 		}
 		entries, _ := hooks[event].([]any)
 		hooks[event] = append(entries, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command, "timeout": timeout}}})
