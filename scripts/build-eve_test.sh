@@ -33,7 +33,6 @@ printf 'native library' > "$LUCIEN_LLAMA_BUILD_DIR/build/install/lib/libllama.te
 EOF
 chmod +x "$WORK/bin/go"
 
-# An incomplete checkout must not be modified; unattended builds get a remedy.
 export EVE_LLAMA_BUILD_DIR="$WORK/incomplete"
 mkdir -p "$EVE_LLAMA_BUILD_DIR"
 printf 'preserve' > "$EVE_LLAMA_BUILD_DIR/sentinel"
@@ -45,7 +44,6 @@ grep -q 'EVE_LLAMA_FRESH=1' "$WORK/output"
 [[ "$(< "$EVE_LLAMA_BUILD_DIR/sentinel")" == preserve ]]
 [[ ! -e "$WORK/native-directory" ]]
 
-# Explicit fresh builds use a new path and leave the old checkout untouched.
 EVE_LLAMA_FRESH=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1
 [[ "$(< "$WORK/native-directory")" != "$EVE_LLAMA_BUILD_DIR" ]]
 [[ "$(< "$EVE_LLAMA_BUILD_DIR/sentinel")" == preserve ]]
@@ -59,7 +57,6 @@ bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1
 [[ "$(< "$WORK/native-directory")" == "$EVE_LLAMA_BUILD_DIR" ]]
 [[ -f "$WORK/module-downloaded" ]]
 
-# An empty module directory fails clearly before invoking the native build.
 export EVE_LLAMA_BUILD_DIR="$WORK/empty-module-checkout"
 rm -f "$WORK/native-directory"
 if TEST_EMPTY_MODULE_DIR=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1; then

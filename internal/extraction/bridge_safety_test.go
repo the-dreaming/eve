@@ -36,7 +36,6 @@ func TestEarlyProposalBridgeExtractionAndSafety(t *testing.T) {
 				t.Fatal("missing early bridge")
 			}
 			generator := &responseGenerator{responses: responses}
-			// A reviewer attempting to recover the decision must not bypass completeness checks.
 			reviewer := &responseGenerator{responses: []string{fmt.Sprintf(`{"evidence_id":"W%dM2","acceptance":"implicit"}`, bridge)}}
 			extractor := NewGenerative(generator, nil, &responseGenerator{}).WithDecisionRecovery(reviewer)
 			extractor.windowCharacters = 100

@@ -1,6 +1,7 @@
 package hook
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,19 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"eve/internal/api"
 )
 
 func Run(action, source, dataDirectory, listenAddress string, input io.Reader, output io.Writer) {
 	// Leave time for the hook process to exit before the host deadline.
-	timeout := 3 * time.Second
-	if action == "reset" {
-		timeout = 1500 * time.Millisecond
-	} else if action == "digest" {
-		timeout = 10 * time.Second
-	}
+	timeout := selectEvent(action, "", "").requestTimeout
 	run(action, source, dataDirectory, listenAddress, input, output, &http.Client{Timeout: timeout})
 }
 
@@ -28,55 +23,70 @@ type httpDoer interface {
 	Do(*http.Request) (*http.Response, error)
 }
 
+type hookInput struct {
+	api.HookPayload
+	ClaudeEvent string `json:"hook_event_name"`
+	CodexEvent  string `json:"event"`
+}
+
 func run(action, source, dataDirectory, listenAddress string, input io.Reader, output io.Writer, client httpDoer) {
-	payloadBytes, _ := io.ReadAll(io.LimitReader(input, 4<<20))
-	var payload api.HookPayload
-	if json.Unmarshal(payloadBytes, &payload) != nil {
+	inputBytes, err := io.ReadAll(io.LimitReader(input, 4<<20))
+	if err != nil {
 		return
 	}
-	payload.Source = source
-	payloadBytes, _ = json.Marshal(payload)
-	endpoint := "/recall"
-	eventName := "UserPromptSubmit"
-	if action == "reset" || strings.EqualFold(payload.Event, "PreCompact") || strings.EqualFold(payload.EventCodex, "PreCompact") {
-		endpoint = "/context/reset"
-	} else if action == "bootstrap" || strings.EqualFold(payload.Event, "SessionStart") || strings.EqualFold(payload.EventCodex, "SessionStart") {
-		endpoint = "/bootstrap"
-		eventName = "SessionStart"
-	} else if action == "digest" || strings.EqualFold(payload.Event, "SessionEnd") || strings.EqualFold(payload.EventCodex, "SessionEnd") {
-		endpoint = "/digest"
+	var invocation hookInput
+	if json.Unmarshal(inputBytes, &invocation) != nil {
+		return
 	}
+	invocation.Source = source
+	event := selectEvent(action, invocation.ClaudeEvent, invocation.CodexEvent)
 	token, _ := os.ReadFile(filepath.Join(dataDirectory, "token"))
-	request, _ := http.NewRequest(http.MethodPost, "http://"+listenAddress+endpoint, strings.NewReader(string(payloadBytes)))
-	if request == nil {
+	request, err := newRequest(listenAddress, event, string(token), invocation.HookPayload)
+	if err != nil {
 		return
 	}
-	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
 	if err != nil {
-		if endpoint == "/digest" {
+		if event == sessionEnd {
 			fmt.Fprintf(os.Stderr, "eve hook digest: request failed (%v); digest may not have been queued\n", err)
 		}
 		return
 	}
 	defer response.Body.Close()
+	writeResponse(output, action, event, response)
+}
+
+func newRequest(address string, event hookEvent, token string, payload api.HookPayload) (*http.Request, error) {
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequest(http.MethodPost, "http://"+address+event.endpoint, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	request.Header.Set("Content-Type", "application/json")
+	return request, nil
+}
+
+func writeResponse(output io.Writer, action string, event hookEvent, response *http.Response) {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
 		fmt.Fprintf(os.Stderr, "eve hook %s: service returned %s: %s\n", action, response.Status, strings.TrimSpace(string(body)))
 		return
 	}
-	if endpoint != "/recall" && endpoint != "/bootstrap" {
+	if !event.writesContext {
 		return
 	}
 	var result api.RecallResponse
 	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) == nil {
-		_ = WriteContextOutput(output, eventName, result.Context)
+		_ = WriteContextOutput(output, event.name, result.Context)
 	}
 }
 
 func WritePromptOutput(writer io.Writer, contextText string) error {
-	return WriteContextOutput(writer, "UserPromptSubmit", contextText)
+	return WriteContextOutput(writer, promptSubmit.name, contextText)
 }
 
 func WriteContextOutput(writer io.Writer, eventName, contextText string) error {

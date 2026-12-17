@@ -23,7 +23,9 @@ import (
 	appconfig "eve/internal/config"
 	"eve/internal/extraction"
 	"eve/internal/hook"
+	"eve/internal/httpapi"
 	"eve/internal/knowledge"
+	"eve/internal/memory"
 	"eve/internal/model"
 	"eve/internal/platform"
 	"eve/internal/reconciliation"
@@ -33,6 +35,7 @@ import (
 	setupflow "eve/internal/setup"
 	statusview "eve/internal/status"
 	"eve/internal/storage/sqlite"
+	"eve/internal/transcript"
 	"eve/internal/updater"
 )
 
@@ -500,18 +503,27 @@ func serve() (resultErr error) {
 		Repository: repository,
 		Embedder:   embedder,
 		Extractor:  extractor,
-		Retriever:  retrieval.NewHybrid(repository),
 		Reconciler: reconciler,
 		Runtime: service.RuntimeInfo{
-			Version:        buildinfo.DisplayVersion(),
-			Model:          configuration.Embedding.Name(),
-			Pooling:        configuration.Embedding.Pooling,
 			DatabasePath:   databasePath,
 			ServiceLogPath: logFile.Name(),
 		},
 	})
+	handler := httpapi.New(token, httpapi.Dependencies{
+		Memory:        memory.New(repository, embedder, retrieval.NewHybrid(repository)),
+		Conversations: applicationService,
+		Capture:       transcript.NewCapture(transcript.ReadTranscriptContext),
+		Ingest:        applicationService,
+		Repository:    repository,
+		Health: httpapi.HealthInfo{
+			StartedAt: time.Now(),
+			Version:   buildinfo.DisplayVersion(),
+			Model:     configuration.Embedding.Name(),
+			Pooling:   configuration.Embedding.Pooling,
+		},
+	})
 	applicationService.StartWorker(ctx)
-	server := &http.Server{Addr: settings.ListenAddress, Handler: applicationService.Routes(token), ReadHeaderTimeout: 3 * time.Second}
+	server := &http.Server{Addr: settings.ListenAddress, Handler: handler, ReadHeaderTimeout: 3 * time.Second}
 	go shutdownOnContext(ctx, server)
 	listener, err := net.Listen("tcp", settings.ListenAddress)
 	if err != nil {

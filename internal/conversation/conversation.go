@@ -2,6 +2,7 @@ package conversation
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 )
@@ -25,7 +26,6 @@ type Message struct {
 	Timestamp time.Time
 }
 
-// CanonicalContent preserves message boundaries, roles and available timestamps for source versioning.
 func (c Conversation) CanonicalContent() string {
 	type canonicalMessage struct {
 		Role      string
@@ -53,4 +53,41 @@ func (c Conversation) Spine() string {
 		parts = append(parts, strings.ToUpper(message.Role)+": "+message.Text)
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+func (captured Conversation) Validate() error {
+	if captured.ID == "" || captured.SessionID == "" || captured.Origin == "" || captured.ContentHash == "" {
+		return errors.New("conversation identity, origin and content hash are required")
+	}
+	if captured.SourceTime.IsZero() {
+		return errors.New("conversation source time is required")
+	}
+	size := len(captured.ID) + len(captured.SessionID) + len(captured.Origin) + len(captured.Project) + len(captured.ContentHash)
+	if size > MaxSnapshotBytes {
+		return errors.New("conversation snapshot exceeds size limit")
+	}
+	for _, message := range captured.Messages {
+		size += len(message.Role) + len(message.Text) + 64
+		if size > MaxSnapshotBytes {
+			return errors.New("conversation snapshot exceeds size limit")
+		}
+		if message.Role != "user" && message.Role != "assistant" {
+			return errors.New("invalid conversation role")
+		}
+	}
+	return nil
+}
+
+func (captured Conversation) Clone() Conversation {
+	captured.ID = strings.Clone(captured.ID)
+	captured.SessionID = strings.Clone(captured.SessionID)
+	captured.Origin = strings.Clone(captured.Origin)
+	captured.Project = strings.Clone(captured.Project)
+	captured.ContentHash = strings.Clone(captured.ContentHash)
+	captured.Messages = append([]Message(nil), captured.Messages...)
+	for i := range captured.Messages {
+		captured.Messages[i].Role = strings.Clone(captured.Messages[i].Role)
+		captured.Messages[i].Text = strings.Clone(captured.Messages[i].Text)
+	}
+	return captured
 }

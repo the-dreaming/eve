@@ -5,7 +5,6 @@ import (
 	"time"
 )
 
-// Stage logs the start and completion of one digest pipeline stage.
 func Stage(session, name string) func(error) {
 	started := time.Now()
 	log.Printf("digest %s: stage=%s event=start", session, name)

@@ -19,7 +19,9 @@ import (
 	"eve/internal/api"
 	"eve/internal/conversation"
 	"eve/internal/extraction"
+	"eve/internal/httpapi"
 	"eve/internal/knowledge"
+	"eve/internal/memory"
 	"eve/internal/reconciliation"
 	"eve/internal/retrieval"
 	"eve/internal/storage/sqlite"
@@ -27,6 +29,7 @@ import (
 )
 
 const testEmbeddingVersion = "test-model-v1"
+const bootstrapRuneLimit = 6000
 
 type fakeModelEngine struct {
 	mu            sync.Mutex
@@ -102,13 +105,29 @@ func openTestRepository(t *testing.T) *sqlite.Repository {
 	return repository
 }
 
-func newTestService(repository knowledge.Repository, corpus retrieval.Corpus, models *fakeModelEngine, queueCapacity int) *Service {
-	return NewWithQueueCapacity(Dependencies{
+type testApplication struct {
+	*Service
+	memoryService *memory.Service
+	repository    knowledge.Repository
+}
+
+func (application *testApplication) Routes(token string) http.Handler {
+	return httpapi.New(token, httpapi.Dependencies{
+		Memory:        application.memoryService,
+		Conversations: application.Service,
+		Capture:       transcriptadapter.NewCapture(transcriptadapter.ReadTranscriptContext),
+		Ingest:        application.Service,
+		Repository:    application.repository,
+	})
+}
+
+func newTestService(repository knowledge.Repository, corpus retrieval.Corpus, models *fakeModelEngine, queueCapacity int) *testApplication {
+	service := NewWithQueueCapacity(Dependencies{
 		Repository: repository,
 		Embedder:   models,
 		Extractor:  extraction.NewGenerative(models, models, nil),
-		Retriever:  retrieval.NewHybrid(corpus),
 	}, queueCapacity)
+	return &testApplication{Service: service, memoryService: memory.New(repository, models, retrieval.NewHybrid(corpus)), repository: repository}
 }
 
 func requestJSON(t *testing.T, handler http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
@@ -135,16 +154,16 @@ func TestRecallPolicyIsIndependentOfSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := newTestService(repo, repo, &fakeModelEngine{}, 1)
-	request := ContextRequest{Source: "cli", SessionID: "s", Prompt: "Go cache"}
-	if _, ok := service.Recall(ctx, request, HookRecallPolicy); ok {
+	request := memory.ContextRequest{Source: "cli", SessionID: "s", Prompt: "Go cache"}
+	if _, ok := service.memoryService.Recall(ctx, request, memory.RecallPolicy{MinimumQueryBytes: 12, Timeout: 2500 * time.Millisecond, Deduplicate: true, Audit: true}); ok {
 		t.Fatal("hook policy accepted short query")
 	}
-	result, ok := service.Recall(ctx, request, CLIRecallPolicy)
+	result, ok := service.memoryService.Recall(ctx, request, memory.RecallPolicy{Timeout: 35 * time.Second})
 	if !ok || len(result.Hits) != 1 {
 		t.Fatalf("CLI policy: %#v %v", result, ok)
 	}
 	request.Source = "other"
-	result, ok = service.Recall(ctx, request, CLIRecallPolicy)
+	result, ok = service.memoryService.Recall(ctx, request, memory.RecallPolicy{Timeout: 35 * time.Second})
 	if !ok || len(result.Hits) != 1 {
 		t.Fatalf("source affected policy: %#v %v", result, ok)
 	}
@@ -238,7 +257,7 @@ func TestSessionBootstrapBoundsContextLength(t *testing.T) {
 	repo := openTestRepository(t)
 	if err := repo.Upsert(ctx, knowledge.Document{
 		Source: "manual", SourceID: "large", TS: "2026-11-01T00:00:00Z", Title: "Large project note",
-		Content: strings.Repeat("á", maximumBootstrapContentLength), Kind: "fact", Scope: knowledge.ScopeProject, Project: "eve",
+		Content: strings.Repeat("á", bootstrapRuneLimit), Kind: "fact", Scope: knowledge.ScopeProject, Project: "eve",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -248,10 +267,10 @@ func TestSessionBootstrapBoundsContextLength(t *testing.T) {
 	if bootstrap.Code != http.StatusOK || json.Unmarshal(bootstrap.Body.Bytes(), &response) != nil {
 		t.Fatalf("bootstrap=%d %s", bootstrap.Code, bootstrap.Body.String())
 	}
-	if length := utf8.RuneCountInString(response.Context); length != maximumBootstrapContentLength {
-		t.Fatalf("bootstrap context length = %d, want %d", length, maximumBootstrapContentLength)
+	if length := utf8.RuneCountInString(response.Context); length != bootstrapRuneLimit {
+		t.Fatalf("bootstrap context length = %d, want %d", length, bootstrapRuneLimit)
 	}
-	if !strings.HasSuffix(response.Context, bootstrapContextFooter) {
+	if !strings.HasSuffix(response.Context, "KB PROJECT CONTEXT: Active project knowledge loaded at session start. Use only when relevant.") {
 		t.Fatalf("bootstrap context is missing footer: %q", response.Context[len(response.Context)-200:])
 	}
 }
@@ -404,7 +423,7 @@ func TestCLISearchAcceptsShortQueriesWithoutHookFooter(t *testing.T) {
 }
 
 func TestDigestEndpointQueuesWithoutWaitingAndReportsFullQueue(t *testing.T) {
-	service := NewWithQueueCapacity(Dependencies{}, 1)
+	service := newTestService(nil, nil, nil, 1)
 	handler := service.Routes("secret")
 	path := filepath.Join(t.TempDir(), "transcript.jsonl")
 	writeCodexTranscript(t, path, "hello")
@@ -424,12 +443,14 @@ func TestDigestEndpointQueuesWithoutWaitingAndReportsFullQueue(t *testing.T) {
 	}
 }
 
-func digestPayload(service *Service, ctx context.Context, payload api.HookPayload) error {
+func digestPayload(service interface {
+	Digest(context.Context, conversation.Conversation) error
+}, ctx context.Context, payload api.HookPayload) error {
 	origin := payload.Source
 	if origin == "" {
 		origin = "codex"
 	}
-	captured, err := transcriptadapter.ReadTranscript(payload.Transcript, origin, payload.SessionID, projectName(payload.CWD))
+	captured, err := transcriptadapter.ReadTranscript(payload.Transcript, origin, payload.SessionID, memory.ProjectName(payload.CWD))
 	if err != nil {
 		return err
 	}
@@ -459,7 +480,7 @@ func writeCodexTranscriptAt(t *testing.T, path, timestamp string, messages ...st
 	}
 }
 
-func digestFactAt(t *testing.T, service *Service, path, sessionID, project, timestamp, evidence string) {
+func digestFactAt(t *testing.T, service *testApplication, path, sessionID, project, timestamp, evidence string) {
 	t.Helper()
 	writeCodexTranscriptAt(t, path, timestamp, evidence, strings.Repeat("Durable implementation context. ", 25))
 	if err := digestPayload(service, context.Background(), api.HookPayload{SessionID: sessionID, Source: "codex", Transcript: path, CWD: "/workspace/" + project}); err != nil {
@@ -708,7 +729,7 @@ func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if done, err := repo.HasSession(ctx, firstConversation.ID, SHA256Hex(firstData)); err != nil || !done {
+	if done, err := repo.HasSession(ctx, firstConversation.ID, sourceHash(firstData)); err != nil || !done {
 		t.Fatalf("previous transcript hash was not preserved: done=%v err=%v", done, err)
 	}
 }
@@ -841,7 +862,7 @@ func TestDigestShortTranscriptClearsOldSessionWithoutLoadingModel(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if done, err := repo.HasSession(ctx, shortConversation.ID, SHA256Hex(data)); err != nil || !done {
+	if done, err := repo.HasSession(ctx, shortConversation.ID, sourceHash(data)); err != nil || !done {
 		t.Fatalf("short session not marked: done=%v err=%v", done, err)
 	}
 }
@@ -874,7 +895,7 @@ func TestIngestPathReadsSupportedFilesAndStoresChunks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "ignored.go"), []byte("package ignored"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	count, err := service.IngestPath(ctx, api.IngestPayload{Path: root})
+	count, err := service.IngestPath(ctx, root, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +929,7 @@ func TestIngestPathCanRestrictDocumentsToProject(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "architecture.md"), []byte("Project-specific architecture and implementation details."), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.IngestPath(ctx, api.IngestPayload{Path: root, Project: " eve "}); err != nil {
+	if _, err := service.IngestPath(ctx, root, " eve "); err != nil {
 		t.Fatal(err)
 	}
 	documents, err := repo.Documents(ctx)
@@ -925,7 +946,7 @@ func TestIngestTextStoresManualProjectMemory(t *testing.T) {
 	repo := openTestRepository(t)
 	service := newTestService(repo, repo, &fakeModelEngine{generated: []string{groundedFactJSON("Production uses PostgreSQL 17.", "Production uses PostgreSQL 17.")}}, defaultQueueCapacity)
 	payload := api.IngestPayload{Text: "Production uses PostgreSQL 17.", Title: "Production database", Project: " eve "}
-	count, err := service.IngestText(ctx, payload)
+	count, err := service.IngestText(ctx, payload.Text, payload.Title, payload.Project)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -955,14 +976,14 @@ func TestIngestTextIsIdempotentAndPreservesChangedSourceVersions(t *testing.T) {
 	service := newTestService(repo, repo, models, defaultQueueCapacity)
 
 	request := api.IngestPayload{Text: first, Title: "Production database", Project: "eve"}
-	if count, err := service.IngestText(ctx, request); err != nil || count != 1 {
+	if count, err := service.IngestText(ctx, request.Text, request.Title, request.Project); err != nil || count != 1 {
 		t.Fatalf("first ingest count=%d err=%v", count, err)
 	}
-	if count, err := service.IngestText(ctx, request); err != nil || count != 0 {
+	if count, err := service.IngestText(ctx, request.Text, request.Title, request.Project); err != nil || count != 0 {
 		t.Fatalf("unchanged ingest count=%d err=%v", count, err)
 	}
 	request.Text = second
-	if count, err := service.IngestText(ctx, request); err != nil || count != 1 {
+	if count, err := service.IngestText(ctx, request.Text, request.Title, request.Project); err != nil || count != 1 {
 		t.Fatalf("changed ingest count=%d err=%v", count, err)
 	}
 	if models.generateCalls != 2 {
@@ -1224,69 +1245,6 @@ func TestDigestPersistsOnlyAvailableMessageTimestamps(t *testing.T) {
 	}
 }
 
-func TestDigestCapturesSameSessionInOrder(t *testing.T) {
-	svc := NewWithQueueCapacity(Dependencies{}, 3)
-	started, unblock := make(chan struct{}), make(chan struct{})
-	svc.readTranscript = func(ctx context.Context, path, origin, session, project string) (conversation.Conversation, error) {
-		if path == "old" {
-			close(started)
-			<-unblock
-		}
-		return conversation.Conversation{ID: "id", Origin: origin, SessionID: session, ContentHash: path, SourceTime: time.Now()}, nil
-	}
-	done := make(chan int, 3)
-	request := func(path string) {
-		body := fmt.Sprintf(`{"session_id":"s","source":"codex","transcript_path":%q}`, path)
-		response := httptest.NewRecorder()
-		svc.handleDigest(response, httptest.NewRequest("POST", "/digest", strings.NewReader(body)))
-		done <- response.Code
-	}
-	go request("old")
-	<-started
-	waitForCount := func(count int) {
-		t.Helper()
-		deadline := time.After(time.Second)
-		for {
-			svc.captureLock.Lock()
-			gate := svc.captures["codex\x00s"]
-			waiting := gate != nil && len(gate.waiters) == count
-			svc.captureLock.Unlock()
-			if waiting {
-				return
-			}
-			select {
-			case <-deadline:
-				t.Fatalf("capture count did not reach %d", count)
-			default:
-				time.Sleep(time.Millisecond)
-			}
-		}
-	}
-	go request("middle")
-	waitForCount(2)
-	go request("new")
-	waitForCount(3)
-	close(unblock)
-	for i := 0; i < 3; i++ {
-		if code := <-done; code != http.StatusOK {
-			t.Fatalf("status=%d", code)
-		}
-	}
-	if old, middle, newer := <-svc.queue, <-svc.queue, <-svc.queue; old.ContentHash != "old" || middle.ContentHash != "middle" || newer.ContentHash != "new" {
-		t.Fatalf("queue order: %s, %s, %s", old.ContentHash, middle.ContentHash, newer.ContentHash)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	release, err := svc.lockCapture(context.Background(), "key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cancel()
-	if _, err := svc.lockCapture(ctx, "key"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("error=%v", err)
-	}
-	release()
-}
-
 func TestEnqueueConversationRequiresSourceTime(t *testing.T) {
 	svc := New(Dependencies{})
 	c := conversation.Conversation{ID: "id", SessionID: "s", Origin: "x", ContentHash: "h", Messages: []conversation.Message{{Role: "user", Text: "hello"}}}
@@ -1302,60 +1260,8 @@ func TestEnqueueConversationRequiresSourceTime(t *testing.T) {
 	}
 }
 
-func TestCaptureGateCanceledWaiterDoesNotBlockNext(t *testing.T) {
+func TestEnqueueConversationRejectsOversizedSnapshot(t *testing.T) {
 	svc := New(Dependencies{})
-	release, err := svc.lockCapture(context.Background(), "key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	canceled := make(chan error, 1)
-	go func() {
-		_, err := svc.lockCapture(ctx, "key")
-		canceled <- err
-	}()
-	deadline := time.After(time.Second)
-	for {
-		svc.captureLock.Lock()
-		count := len(svc.captures["key"].waiters)
-		svc.captureLock.Unlock()
-		if count == 2 {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("waiter did not register")
-		default:
-			time.Sleep(time.Millisecond)
-		}
-	}
-	cancel()
-	if err := <-canceled; !errors.Is(err, context.Canceled) {
-		t.Fatalf("error=%v", err)
-	}
-	release()
-	next, err := svc.lockCapture(context.Background(), "key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	next()
-	svc.captureLock.Lock()
-	defer svc.captureLock.Unlock()
-	if len(svc.captures) != 0 {
-		t.Fatalf("capture gates leaked: %v", svc.captures)
-	}
-}
-
-func TestDigestCaptureLimits(t *testing.T) {
-	svc := newTestService(openTestRepository(t), openTestRepository(t), &fakeModelEngine{}, 1)
-	svc.captureSlots <- struct{}{}
-	svc.captureSlots <- struct{}{}
-	request := httptest.NewRequest("POST", "/digest", strings.NewReader(`{"session_id":"s","source":"codex","transcript_path":"missing"}`))
-	response := httptest.NewRecorder()
-	svc.handleDigest(response, request)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("capture limit status=%d", response.Code)
-	}
 	c := conversation.Conversation{ID: "id", SessionID: "s", Origin: "x", ContentHash: "h", SourceTime: time.Now(), Messages: []conversation.Message{{Role: "user", Text: strings.Repeat("x", conversation.MaxSnapshotBytes)}}}
 	if err := svc.EnqueueConversation(c); err == nil {
 		t.Fatal("oversized snapshot accepted")

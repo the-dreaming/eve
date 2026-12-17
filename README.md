@@ -118,7 +118,7 @@ Codex transcript normalization preserves repeated messages, including potentiall
 
 Runtime context filtering removes only complete recognized wrappers at the beginning of a user message, including Codex AGENTS.md headings. Tags elsewhere and incomplete wrappers are preserved. A literal message that starts with a complete standalone wrapper is indistinguishable from injected context and may be removed; injected context elsewhere is preserved.
 
-The service exposes structured `Bootstrap` and `Recall` results and a `ResetContext` operation. Callers supply a `service.ContextRequest` and an explicit `RecallPolicy`; the HTTP adapter selects the existing CLI or hook policy for compatibility and formats the response. A truncated bootstrap entry carries its identity and bounded title and content fields with a partial indicator; truncated records are not marked as fully injected. A future integration can also supply a `conversation.Conversation` snapshot through `EnqueueConversation`. The caller supplies a stable conversation ID, source session ID, origin, content hash, project and source chronology, plus user/assistant messages with timestamps where available. Conversation IDs key deduplication and source versions independently of the source session, which remains provenance and is used for session inspection and forgetting. The queue owns a copy of the snapshot. Claude and Codex transcripts are read and normalized on the service side before enqueueing; the worker does not reopen them. Capture accepts regular files only, streams and hashes at most 128 MiB of raw transcript with an 8 MiB per-line limit, and allows at most two concurrent reads. Captures for the same provider session are serialized through enqueueing; normalized snapshots are limited to 8 MiB each and the default queue holds 32. The single worker processes snapshots in enqueue order; future integrations must serialize capture and enqueue for each conversation and submit versions in their intended order. Edits, truncation and reordered messages are supported; timestamps do not determine version order. Capture and queue failures are logged and returned to the hook. Digest hooks allow ten seconds for the request and report transport failures; a timeout leaves the queue outcome uncertain. The in-memory queue does not guarantee delivery across service restarts. Hook-specific output stays in `internal/hook`.
+`internal/memory` exposes structured `Bootstrap` and `Recall` results and a `ResetContext` operation. Callers supply a `memory.ContextRequest` and an explicit `RecallPolicy`; `internal/httpapi` selects the CLI or hook policy and formats the response. A truncated bootstrap entry carries its identity and bounded title and content fields with a partial indicator; truncated records are not marked as fully injected. A future integration can also supply a `conversation.Conversation` snapshot through `EnqueueConversation`. The caller supplies a stable conversation ID, source session ID, origin, content hash, project and source chronology, plus user/assistant messages with timestamps where available. Conversation IDs key deduplication and source versions independently of the source session, which remains provenance and is used for session inspection and forgetting. The queue owns a copy of the snapshot. Claude and Codex transcripts are read and normalized on the service side before enqueueing; the worker does not reopen them. Capture accepts regular files only, streams and hashes at most 128 MiB of raw transcript with an 8 MiB per-line limit, and allows at most two concurrent reads. Captures for the same provider session are serialized through enqueueing; normalized snapshots are limited to 8 MiB each and the default queue holds 32. The single worker processes snapshots in enqueue order; future integrations must serialize capture and enqueue for each conversation and submit versions in their intended order. Edits, truncation and reordered messages are supported; timestamps do not determine version order. Capture and queue failures are logged and returned to the hook. Digest hooks allow ten seconds for the request and report transport failures; a timeout leaves the queue outcome uncertain. The in-memory queue does not guarantee delivery across service restarts. Hook-specific output stays in `internal/hook`.
 
 ## Models and local data
 
@@ -154,7 +154,8 @@ The Go source follows the standard command-plus-internal-packages layout:
 
 ```text
 cmd/eve                 executable composition
-internal/api              hook transport contract
+internal/api              local HTTP payloads
+internal/httpapi          authenticated HTTP routes and transport adapters
 internal/extraction       replaceable knowledge extraction
 internal/reconciliation   replaceable cross-source knowledge reconciliation
 internal/knowledge        persistence contract and domain types
@@ -164,7 +165,8 @@ internal/transcript       provider transcript capture and normalization
 internal/conversation     client-independent conversation contract
 internal/digest           extraction validation
 internal/retrieval        similarity, lexical matching and ranking
-internal/service          application and HTTP service
+internal/memory           session bootstrap, recall, and context tracking
+internal/service          conversation digestion and knowledge ingestion
 internal/hook             Codex and Claude hook integration
 internal/platform         operating-system integration
 internal/settings         process-level constants

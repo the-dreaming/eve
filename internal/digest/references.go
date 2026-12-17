@@ -41,7 +41,6 @@ func ReferenceWindow(spine string, window int) (string, EvidenceReferences) {
 	return numbered.String(), references
 }
 
-// ReferenceMessages assigns roles directly from the normalized snapshot.
 func ReferenceMessages(messages []conversation.Message, window int) (string, EvidenceReferences) {
 	positions := make([]EvidencePosition, len(messages))
 	for i := range positions {
@@ -50,7 +49,6 @@ func ReferenceMessages(messages []conversation.Message, window int) (string, Evi
 	return ReferenceMessagesAt(messages, positions, window)
 }
 
-// ReferenceMessagesAt associates window references with original conversation positions.
 func ReferenceMessagesAt(messages []conversation.Message, positions []EvidencePosition, window int) (string, EvidenceReferences) {
 	references := make(EvidenceReferences, len(messages))
 	var numbered strings.Builder
@@ -196,7 +194,6 @@ func (references EvidenceReferences) MessageFollowsAllEvidence(_ string, evidenc
 	return true
 }
 
-// LaterPassages ranks literal excerpts from later messages by shared topic terms.
 // Repeated messages in overlapping windows contribute a single passage.
 func (references EvidenceReferences) LaterPassages(spine, evidence, claim string, limit int) []EvidencePassage {
 	terms := knowledgeTerms(claim)
@@ -254,7 +251,6 @@ type EvidencePassage struct {
 	position EvidencePosition
 }
 
-// LaterFactMatch returns only evidence that follows all support for the earlier claim.
 func (references EvidenceReferences) LaterFactMatch(spine, earlierIDs, laterIDs, earlierClaim, laterClaim string) (float64, string) {
 	score := knowledgeOverlap(earlierClaim, laterClaim)
 	if score == 0 {

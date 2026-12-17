@@ -1,4 +1,4 @@
-package service
+package memory
 
 import (
 	"context"
@@ -23,7 +23,7 @@ func TestBootstrapPartialHeaderMatchesStructuredFields(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s := newTestService(repo, repo, &fakeModelEngine{}, 1)
+			s := newTestService(repo)
 			result := s.Bootstrap(ctx, ContextRequest{Project: "eve", SessionID: "s"})
 			if len(result.Entries) != 2 || !result.Entries[1].Partial {
 				t.Fatalf("entries %#v", result.Entries)
@@ -39,7 +39,7 @@ func TestBootstrapPartialHeaderMatchesStructuredFields(t *testing.T) {
 			if entry.Document.Title != title || entry.Document.Content != content {
 				t.Fatalf("visible=%q entry=%#v", visible, entry)
 			}
-			full := formatBootstrap(result)
+			full := FormatBootstrap(result)
 			if !strings.HasSuffix(strings.TrimSuffix(full, bootstrapContextFooter), visible) || utf8.RuneCountInString(full) > maximumBootstrapContentLength {
 				t.Fatalf("incorrect rendered boundary %q", visible)
 			}

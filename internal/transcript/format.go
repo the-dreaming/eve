@@ -1,0 +1,81 @@
+package transcript
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+type format struct {
+	message       func(record) (role string, content any, err error)
+	cleanUserText func(string) string
+}
+
+func lookupFormat(origin string) (format, error) {
+	switch origin {
+	case "codex":
+		return format{message: codexMessage, cleanUserText: stripCodexContext}, nil
+	case "claude":
+		return format{message: claudeMessage, cleanUserText: stripClaudeContext}, nil
+	default:
+		return format{}, fmt.Errorf("unsupported transcript origin %q", origin)
+	}
+}
+
+type record struct {
+	fields, message, payload map[string]any
+	kind                     string
+}
+
+func decodeRecord(fields map[string]any) record {
+	kind, _ := fields["type"].(string)
+	message, _ := fields["message"].(map[string]any)
+	payload, _ := fields["payload"].(map[string]any)
+	return record{fields: fields, message: message, payload: payload, kind: kind}
+}
+
+func (record record) timestamps() (first, newest time.Time) {
+	for _, fields := range []map[string]any{record.fields, record.message, record.payload} {
+		for _, key := range []string{"timestamp", "created_at", "time"} {
+			if at, ok := timestamp(fields[key]); ok {
+				if first.IsZero() {
+					first = at
+				}
+				if at.After(newest) {
+					newest = at
+				}
+			}
+		}
+	}
+	return first, newest
+}
+
+func textContent(v any) (string, error) {
+	if s, ok := v.(string); ok {
+		return s, nil
+	}
+	blocks, ok := v.([]any)
+	if !ok || len(blocks) == 0 {
+		return "", fmt.Errorf("expected nonempty content blocks or text")
+	}
+	var parts []string
+	for _, raw := range blocks {
+		block, ok := raw.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("invalid content block")
+		}
+		kind, _ := block["type"].(string)
+		switch kind {
+		case "text", "input_text", "output_text":
+			s, ok := block["text"].(string)
+			if !ok {
+				return "", fmt.Errorf("invalid %s block text", kind)
+			}
+			parts = append(parts, s)
+		case "tool_use", "tool_result", "server_tool_use", "web_search_tool_result", "web_fetch_tool_result", "code_execution_tool_result", "bash_code_execution_tool_result", "text_editor_code_execution_tool_result", "mcp_tool_use", "mcp_tool_result", "tool_search_tool_result", "container_upload", "document", "search_result", "thinking", "redacted_thinking", "image", "input_image", "refusal":
+		default:
+			return "", fmt.Errorf("unsupported content block type %q", kind)
+		}
+	}
+	return strings.Join(parts, "\n"), nil
+}

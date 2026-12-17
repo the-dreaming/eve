@@ -152,3 +152,26 @@ func TestDigestReportsTransportFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestRunUsesHostEventWhenActionIsAbsent(t *testing.T) {
+	for _, test := range []struct {
+		name, input, endpoint string
+	}{
+		{name: "Codex", input: `{"event":"SessionStart","session_id":"s1"}`, endpoint: "/bootstrap"},
+		{name: "Claude", input: `{"hook_event_name":"PreCompact","session_id":"s1"}`, endpoint: "/context/reset"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &recordingHTTPClient{}
+			run("", strings.ToLower(test.name), t.TempDir(), "127.0.0.1:37841", strings.NewReader(test.input), io.Discard, client)
+			if client.path != test.endpoint || client.payload["session_id"] != "s1" {
+				t.Fatalf("path = %q, payload = %#v", client.path, client.payload)
+			}
+			if _, exists := client.payload["event"]; exists {
+				t.Fatalf("Codex event passed to daemon: %#v", client.payload)
+			}
+			if _, exists := client.payload["hook_event_name"]; exists {
+				t.Fatalf("Claude event passed to daemon: %#v", client.payload)
+			}
+		})
+	}
+}

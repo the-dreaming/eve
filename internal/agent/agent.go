@@ -1,17 +1,16 @@
 package agent
 
-import (
-	"slices"
-)
+import "slices"
 
 type Definition struct {
-	Name  string
-	Label string
+	Name           string
+	Label          string
+	HookConfigPath string
 }
 
 var definitions = []Definition{
-	{Name: "codex", Label: "Codex"},
-	{Name: "claude", Label: "Claude Code"},
+	{Name: "codex", Label: "Codex", HookConfigPath: ".codex/hooks.json"},
+	{Name: "claude", Label: "Claude Code", HookConfigPath: ".claude/settings.json"},
 }
 
 func Definitions() []Definition { return slices.Clone(definitions) }
