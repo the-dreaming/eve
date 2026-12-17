@@ -114,6 +114,8 @@ The integration selection is the desired state. Running `setup` again adds hooks
 
 ### Integration boundaries
 
+Bootstrap, recall, and end-of-session capture use the same project resolution. Send `project` on each event that needs an explicit scope. Otherwise Eve uses the basename of `cwd`, with `unknown` as the fallback for an empty value, the filesystem root, or `.`.
+
 Codex transcript normalization preserves repeated messages, including potentially duplicated event and response representations: their identifiers are not known to provide a reliable shared message namespace. Tool-only rows do not contribute to source chronology. Extraction can recover a decision from a partial proposal only after reviewing the complete proposal and reply within a bounded input and grounding the result. Brief acknowledgments can be recovered through that review, but questions, explicit alternatives and oversized context are conservatively excluded, so valid acceptances can still be missed. When grounding is enabled, records whose complete evidence exceeds its input budget are rejected rather than retained unverified.
 
 Runtime context filtering removes only complete recognized wrappers at the beginning of a user message, including Codex AGENTS.md headings. Tags elsewhere and incomplete wrappers are preserved. A literal message that starts with a complete standalone wrapper is indistinguishable from injected context and may be removed; injected context elsewhere is preserved.

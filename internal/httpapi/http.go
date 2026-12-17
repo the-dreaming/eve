@@ -303,7 +303,7 @@ func (server handler) handleDigest(writer http.ResponseWriter, request *http.Req
 	}
 	capture := transcript.CaptureRequest{
 		Path: payload.Transcript, Origin: payload.Source,
-		SessionID: payload.SessionID, Project: memory.ProjectName(payload.CWD),
+		SessionID: payload.SessionID, Project: memory.ResolveProject(payload.Project, payload.CWD),
 	}
 	err := server.Capture.Submit(request.Context(), capture, func(snapshot conversation.Conversation) error {
 		server.Memory.ResetContext(knowledge.SessionKey{ID: snapshot.SessionID, Provider: snapshot.Origin})

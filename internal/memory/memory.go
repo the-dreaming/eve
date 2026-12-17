@@ -73,11 +73,8 @@ type RecallPolicy struct {
 func (service *Service) Bootstrap(parent context.Context, payload ContextRequest) BootstrapResult {
 	session := payload.sessionKey()
 	service.ResetContext(session)
-	project := strings.TrimSpace(payload.Project)
-	if project == "" && strings.TrimSpace(payload.CWD) != "" {
-		project = ProjectName(payload.CWD)
-	}
-	if project == "" || project == "unknown" {
+	project := ResolveProject(payload.Project, payload.CWD)
+	if project == "unknown" {
 		return BootstrapResult{}
 	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
@@ -113,10 +110,7 @@ func (service *Service) Recall(parent context.Context, payload ContextRequest, p
 		log.Printf("recall embedding: duration=%s error=%v", embeddingElapsed, err)
 		return RecallResult{}, false
 	}
-	project := strings.TrimSpace(payload.Project)
-	if project == "" {
-		project = ProjectName(payload.CWD)
-	}
+	project := ResolveProject(payload.Project, payload.CWD)
 	searchStarted := time.Now()
 	explanation, err := service.retriever.Explain(ctx, retrieval.Query{Text: query, Vector: queryVector, Limit: 4, Project: project})
 	if err != nil {
@@ -134,7 +128,13 @@ func (service *Service) Recall(parent context.Context, payload ContextRequest, p
 	return RecallResult{Hits: hits}, true
 }
 
-func ProjectName(workingDirectory string) string {
+func ResolveProject(explicitProject, workingDirectory string) string {
+	if project := strings.TrimSpace(explicitProject); project != "" {
+		return project
+	}
+	if strings.TrimSpace(workingDirectory) == "" {
+		return "unknown"
+	}
 	project := filepath.Base(filepath.Clean(workingDirectory))
 	if project == "." || project == string(filepath.Separator) || project == "" {
 		return "unknown"

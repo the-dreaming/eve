@@ -451,7 +451,7 @@ func digestPayload(service interface {
 	if origin == "" {
 		origin = "codex"
 	}
-	captured, err := integrations.ReadTranscript(ctx, transcriptadapter.CaptureRequest{Path: payload.Transcript, Origin: origin, SessionID: payload.SessionID, Project: memory.ProjectName(payload.CWD)})
+	captured, err := integrations.ReadTranscript(ctx, transcriptadapter.CaptureRequest{Path: payload.Transcript, Origin: origin, SessionID: payload.SessionID, Project: memory.ResolveProject(payload.Project, payload.CWD)})
 	if err != nil {
 		return err
 	}
