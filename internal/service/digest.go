@@ -24,7 +24,7 @@ func (service *Service) Digest(ctx context.Context, captured conversation.Conver
 		ConversationID: captured.ID, SessionID: sessionID,
 		TranscriptHash: captured.ContentHash, Source: source,
 	}
-	alreadyDigested, err := service.repository.HasConversationSource(ctx, captured.ID, source.ID)
+	alreadyDigested, err := service.repository.HasConversationSource(ctx, captured.Origin, captured.ID, source.ID)
 	if err != nil {
 		return err
 	}

@@ -14,7 +14,7 @@ import (
 func (service *Service) recordRecall(ctx context.Context, request ContextRequest, query, project string, explanation retrieval.Explanation, hits []knowledge.Hit, suppressed map[string]bool) {
 	now := time.Now().UTC()
 	event := knowledge.RecallEvent{
-		ID:            recallID(request.SessionID, query, now),
+		ID:            recallID(request.sessionKey(), query, now),
 		SessionID:     request.SessionID,
 		Source:        request.Source,
 		Project:       project,
@@ -55,7 +55,7 @@ func (service *Service) recordRecall(ctx context.Context, request ContextRequest
 	}
 }
 
-func recallID(sessionID, query string, at time.Time) string {
-	hash := sha256.Sum256([]byte(sessionID + "\x00" + query + "\x00" + at.Format(time.RFC3339Nano)))
+func recallID(session knowledge.SessionKey, query string, at time.Time) string {
+	hash := sha256.Sum256([]byte(session.Provider + "\x00" + session.ID + "\x00" + query + "\x00" + at.Format(time.RFC3339Nano)))
 	return hex.EncodeToString(hash[:])
 }

@@ -180,3 +180,33 @@ func TestRecallShowFocusesOnInjectedMemoriesWhileExplainShowsAuditDetails(t *tes
 		}
 	}
 }
+
+func TestSessionCommandArgumentsIdentifyProvider(t *testing.T) {
+	for _, test := range []struct {
+		action                       string
+		args                         []string
+		provider                     string
+		qualified, wantJSON, invalid bool
+	}{
+		{action: "show", args: []string{"native", "--json"}, wantJSON: true},
+		{action: "forget", args: []string{"--provider", "codex", "native"}, provider: "codex", qualified: true},
+		{action: "show", args: []string{"native", "--provider=", "--json"}, qualified: true, wantJSON: true},
+		{action: "forget", args: []string{"native", "--provider=codex", "--provider=claude"}, invalid: true},
+		{action: "show", args: []string{"native", "--provider"}, invalid: true},
+		{action: "list", args: []string{"--provider=codex"}, invalid: true},
+	} {
+		t.Run(test.action+" "+strings.Join(test.args, " "), func(t *testing.T) {
+			selection, asJSON, err := sessionCommandArguments(test.action, test.args)
+			if test.invalid {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil || selection.ID != "native" || asJSON != test.wantJSON ||
+				(selection.Provider != nil) != test.qualified || (test.qualified && *selection.Provider != test.provider) {
+				t.Fatalf("selection = %#v, JSON = %t, err = %v", selection, asJSON, err)
+			}
+		})
+	}
+}

@@ -94,149 +94,6 @@ func (repository *Repository) Sources(ctx context.Context) ([]knowledge.Source, 
 	return sources, rows.Err()
 }
 
-// Prefer a current conversation source; if several exist, the smallest
-// conversation ID wins. Older databases without a valid reference use source time.
-const sessionMetadataSource = `SELECT id FROM (
- SELECT s.id AS id, 0 AS priority, c.conversation_id AS conversation, s.created_at AS created_at
- FROM digested_conversations c JOIN knowledge_sources s ON s.id=c.source_id AND s.kind='session' AND s.source_key=c.conversation_id
- WHERE c.session_id=ds.session_id
- UNION ALL
- SELECT s.id, 1, '', s.created_at FROM knowledge_sources s
- WHERE s.kind='session' AND s.source_key IN (SELECT conversation_id FROM digested_conversations WHERE session_id=ds.session_id UNION SELECT ds.session_id)
- ) ORDER BY priority,conversation,created_at DESC,id DESC LIMIT 1`
-
-func (repository *Repository) Sessions(ctx context.Context) ([]knowledge.Session, error) {
-	rows, err := repository.database.QueryContext(ctx, `SELECT
- ds.session_id,ds.transcript_hash,ds.created_at,
- COALESCE((SELECT provider FROM knowledge_sources WHERE id=(`+sessionMetadataSource+`)),''),
- COALESCE((SELECT project FROM knowledge_sources WHERE id=(`+sessionMetadataSource+`)),''),
- (SELECT COUNT(*) FROM knowledge_sources WHERE kind='session' AND source_key IN (SELECT conversation_id FROM digested_conversations WHERE session_id=ds.session_id UNION SELECT ds.session_id)),
- (SELECT COUNT(*) FROM docs WHERE status='active' AND (origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND source_key IN (SELECT conversation_id FROM digested_conversations WHERE session_id=ds.session_id UNION SELECT ds.session_id)) OR (origin_id='' AND json_extract(metadata,'$.session_id')=ds.session_id))),
- (SELECT COUNT(*) FROM docs WHERE status='superseded' AND (origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND source_key IN (SELECT conversation_id FROM digested_conversations WHERE session_id=ds.session_id UNION SELECT ds.session_id)) OR (origin_id='' AND json_extract(metadata,'$.session_id')=ds.session_id)))
- FROM digested_sessions ds ORDER BY ds.created_at DESC,ds.session_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var sessions []knowledge.Session
-	for rows.Next() {
-		var session knowledge.Session
-		if err := rows.Scan(&session.ID, &session.TranscriptHash, &session.DigestedAt, &session.Provider, &session.Project, &session.SourceVersions, &session.ActiveRecords, &session.SupersededRecords); err != nil {
-			return nil, err
-		}
-		sessions = append(sessions, session)
-	}
-	return sessions, rows.Err()
-}
-
-func (repository *Repository) Session(ctx context.Context, sessionID string) (knowledge.Session, error) {
-	var session knowledge.Session
-	err := repository.database.QueryRowContext(ctx, `SELECT ds.session_id,ds.transcript_hash,ds.created_at, COALESCE((SELECT provider FROM knowledge_sources WHERE id=(`+sessionMetadataSource+`)),''), COALESCE((SELECT project FROM knowledge_sources WHERE id=(`+sessionMetadataSource+`)),'') FROM digested_sessions ds WHERE ds.session_id=?`, sessionID).Scan(&session.ID, &session.TranscriptHash, &session.DigestedAt, &session.Provider, &session.Project)
-	if errors.Is(err, sql.ErrNoRows) {
-		return session, knowledge.ErrNotFound
-	}
-	if err != nil {
-		return session, err
-	}
-	sourceRows, err := repository.database.QueryContext(ctx, `SELECT id,kind,source_key,provider,project,title,content,content_hash,created_at FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=? ORDER BY created_at,id`, sessionID)
-	if err != nil {
-		return session, err
-	}
-	for sourceRows.Next() {
-		var source knowledge.Source
-		if err := sourceRows.Scan(&source.ID, &source.Kind, &source.Key, &source.Provider, &source.Project, &source.Title, &source.Content, &source.ContentHash, &source.CreatedAt); err != nil {
-			sourceRows.Close()
-			return session, err
-		}
-		session.Sources = append(session.Sources, source)
-	}
-	if err := sourceRows.Err(); err != nil {
-		sourceRows.Close()
-		return session, err
-	}
-	if err := sourceRows.Close(); err != nil {
-		return session, err
-	}
-	documentRows, err := repository.database.QueryContext(ctx, `SELECT source,source_id,ts,title,content,metadata,kind,area,scope,project,embedding,status,superseded_by,superseded_at,consolidation_reason,origin_id FROM docs WHERE origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?) OR (origin_id='' AND json_extract(metadata,'$.session_id')=?) ORDER BY id`, sessionID, sessionID)
-	if err != nil {
-		return session, err
-	}
-	defer documentRows.Close()
-	for documentRows.Next() {
-		document, err := scanDocument(documentRows)
-		if err != nil {
-			return session, err
-		}
-		session.Documents = append(session.Documents, document)
-		if document.Status == knowledge.StatusActive {
-			session.ActiveRecords++
-		} else if document.Status == knowledge.StatusSuperseded {
-			session.SupersededRecords++
-		}
-	}
-	if err := documentRows.Err(); err != nil {
-		return session, err
-	}
-	session.SourceVersions = len(session.Sources)
-	return session, nil
-}
-
-func (repository *Repository) ForgetSession(ctx context.Context, sessionID string) (knowledge.ForgetResult, error) {
-	result := knowledge.ForgetResult{SessionID: sessionID}
-	transaction, err := repository.database.BeginTx(ctx, nil)
-	if err != nil {
-		return result, err
-	}
-	defer transaction.Rollback()
-	var exists int
-	if err := transaction.QueryRowContext(ctx, `SELECT COUNT(*) FROM digested_sessions WHERE session_id=?`, sessionID).Scan(&exists); err != nil {
-		return result, err
-	}
-	if exists == 0 {
-		return result, knowledge.ErrNotFound
-	}
-	if err := transaction.QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?`, sessionID).Scan(&result.RemovedSources); err != nil {
-		return result, err
-	}
-	if err := transaction.QueryRowContext(ctx, `SELECT COUNT(*) FROM docs WHERE origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?) OR (origin_id='' AND json_extract(metadata,'$.session_id')=?)`, sessionID, sessionID).Scan(&result.RemovedRecords); err != nil {
-		return result, err
-	}
-	if err := transaction.QueryRowContext(ctx, `SELECT COUNT(*) FROM recall_events WHERE session_id=?`, sessionID).Scan(&result.RemovedRecalls); err != nil {
-		return result, err
-	}
-	reactivated, err := transaction.ExecContext(ctx, `UPDATE docs SET status='active',superseded_by='',superseded_at='',consolidation_reason='' WHERE status='superseded' AND superseded_by IN (
- SELECT source_id FROM docs WHERE origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?) OR (origin_id='' AND json_extract(metadata,'$.session_id')=?))
- AND NOT (origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?) OR (origin_id='' AND json_extract(metadata,'$.session_id')=?))`, sessionID, sessionID, sessionID, sessionID)
-	if err != nil {
-		return result, err
-	}
-	if count, err := reactivated.RowsAffected(); err == nil {
-		result.ReactivatedRecords = int(count)
-	}
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM docs WHERE origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?) OR (origin_id='' AND json_extract(metadata,'$.session_id')=?)`, sessionID, sessionID); err != nil {
-		return result, err
-	}
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM knowledge_sources WHERE kind='session' AND COALESCE((SELECT session_id FROM digested_conversations WHERE conversation_id=knowledge_sources.source_key),source_key)=?`, sessionID); err != nil {
-		return result, err
-	}
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM recall_results WHERE recall_id IN (SELECT id FROM recall_events WHERE session_id=?)`, sessionID); err != nil {
-		return result, err
-	}
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM recall_events WHERE session_id=?`, sessionID); err != nil {
-		return result, err
-	}
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM digested_conversations WHERE session_id=?`, sessionID); err != nil {
-		return result, err
-	}
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM digested_sessions WHERE session_id=?`, sessionID); err != nil {
-		return result, err
-	}
-	if err := transaction.Commit(); err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
 func (repository *Repository) RecordRecall(ctx context.Context, event knowledge.RecallEvent) error {
 	transaction, err := repository.database.BeginTx(ctx, nil)
 	if err != nil {
@@ -355,12 +212,13 @@ type documentScanner interface {
 
 func scanDocument(scanner documentScanner) (knowledge.Document, error) {
 	var document knowledge.Document
-	var metadata string
+	var timestamp, title, metadata, kind, area sql.NullString
 	var encodedVector []byte
-	if err := scanner.Scan(&document.Source, &document.SourceID, &document.TS, &document.Title, &document.Content, &metadata, &document.Kind, &document.Area, &document.Scope, &document.Project, &encodedVector, &document.Status, &document.SupersededBy, &document.SupersededAt, &document.ConsolidationReason, &document.OriginID); err != nil {
+	if err := scanner.Scan(&document.Source, &document.SourceID, &timestamp, &title, &document.Content, &metadata, &kind, &area, &document.Scope, &document.Project, &encodedVector, &document.Status, &document.SupersededBy, &document.SupersededAt, &document.ConsolidationReason, &document.OriginID); err != nil {
 		return document, err
 	}
-	_ = json.Unmarshal([]byte(metadata), &document.Metadata)
+	document.TS, document.Title, document.Kind, document.Area = timestamp.String, title.String, kind.String, area.String
+	_ = json.Unmarshal([]byte(metadata.String), &document.Metadata)
 	document.Vector = decodeVector(encodedVector)
 	return document, nil
 }
@@ -393,18 +251,18 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source,source_id) DO UPDATE 
 content=excluded.content,metadata=excluded.metadata,kind=excluded.kind,area=excluded.area,scope=excluded.scope,project=excluded.project,embedding=excluded.embedding,
 status=excluded.status,superseded_by=excluded.superseded_by,superseded_at=excluded.superseded_at,consolidation_reason=excluded.consolidation_reason,origin_id=excluded.origin_id`
 
-func (repository *Repository) HasSession(ctx context.Context, sessionID, transcriptHash string) (bool, error) {
+func (repository *Repository) HasConversationCapture(ctx context.Context, provider, conversationID, transcriptHash string) (bool, error) {
 	var storedHash string
-	err := repository.database.QueryRowContext(ctx, `SELECT transcript_hash FROM digested_conversations WHERE conversation_id=?`, sessionID).Scan(&storedHash)
+	err := repository.database.QueryRowContext(ctx, `SELECT transcript_hash FROM digested_conversations WHERE provider=? AND conversation_id=?`, provider, conversationID).Scan(&storedHash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	return storedHash == transcriptHash, err
 }
 
-func (repository *Repository) HasConversationSource(ctx context.Context, conversationID, sourceID string) (bool, error) {
+func (repository *Repository) HasConversationSource(ctx context.Context, provider, conversationID, sourceID string) (bool, error) {
 	var count int
-	err := repository.database.QueryRowContext(ctx, `SELECT COUNT(*) FROM digested_conversations WHERE conversation_id=? AND source_id=?`, conversationID, sourceID).Scan(&count)
+	err := repository.database.QueryRowContext(ctx, `SELECT COUNT(*) FROM digested_conversations WHERE provider=? AND conversation_id=? AND source_id=?`, provider, conversationID, sourceID).Scan(&count)
 	return count == 1, err
 }
 
@@ -420,15 +278,16 @@ func (repository *Repository) CommitSession(ctx context.Context, commit knowledg
 		return err
 	}
 	defer transaction.Rollback()
+	provider := commit.Source.Provider
 	if commit.CaptureOnly {
-		result, err := transaction.ExecContext(ctx, `UPDATE digested_conversations SET transcript_hash=? WHERE conversation_id=? AND source_id=?`, commit.TranscriptHash, commit.ConversationID, commit.Source.ID)
+		result, err := transaction.ExecContext(ctx, `UPDATE digested_conversations SET transcript_hash=? WHERE provider=? AND conversation_id=? AND session_id=? AND source_id=?`, commit.TranscriptHash, provider, commit.ConversationID, commit.SessionID, commit.Source.ID)
 		if err != nil {
 			return err
 		}
 		if n, err := result.RowsAffected(); err != nil || n != 1 {
 			return fmt.Errorf("conversation source changed during capture update")
 		}
-		if _, err := transaction.ExecContext(ctx, `UPDATE digested_sessions SET transcript_hash=? WHERE session_id=?`, commit.TranscriptHash, commit.SessionID); err != nil {
+		if _, err := transaction.ExecContext(ctx, `UPDATE digested_sessions SET transcript_hash=? WHERE provider=? AND session_id=?`, commit.TranscriptHash, provider, commit.SessionID); err != nil {
 			return err
 		}
 		if _, err := transaction.ExecContext(ctx, `UPDATE docs SET metadata=json_set(metadata,'$.transcript_hash',?) WHERE origin_id=?`, commit.TranscriptHash, commit.Source.ID); err != nil {
@@ -437,7 +296,10 @@ func (repository *Repository) CommitSession(ctx context.Context, commit knowledg
 		return transaction.Commit()
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	legacyIDs, err := documentIDs(ctx, transaction, `SELECT source_id FROM docs WHERE status='active' AND source='transcripts' AND ((origin_id='' AND json_extract(metadata,'$.session_id')=? AND COALESCE(json_extract(metadata,'$.agent_source'),?)=?) OR origin_id IN (SELECT id FROM knowledge_sources WHERE kind='session' AND source_key=? AND provider=?))`, commit.SessionID, commit.Source.Provider, commit.Source.Provider, commit.SessionID, commit.Source.Provider)
+	legacyIDs, err := documentIDs(ctx, transaction, `SELECT source_id FROM docs WHERE status='active' AND source='transcripts' AND ((origin_id='' AND json_extract(metadata,'$.session_id')=? AND COALESCE(json_extract(metadata,'$.agent_source'),'')=?) OR origin_id IN (
+ SELECT s.id FROM knowledge_sources s WHERE s.kind='session' AND s.source_key=? AND s.provider=?
+ AND NOT EXISTS (SELECT 1 FROM digested_conversations c WHERE c.provider=s.provider AND c.conversation_id=s.source_key AND c.session_id<>?)
+ ))`, commit.SessionID, provider, commit.SessionID, provider, commit.SessionID)
 	if err != nil {
 		return err
 	}
@@ -452,12 +314,17 @@ func (repository *Repository) CommitSession(ctx context.Context, commit knowledg
 	if conversationID == "" {
 		conversationID = commit.SessionID
 	}
-	if _, err := transaction.ExecContext(ctx, `INSERT INTO digested_conversations(conversation_id,session_id,transcript_hash,source_id) VALUES(?,?,?,?)
-ON CONFLICT(conversation_id) DO UPDATE SET session_id=excluded.session_id,transcript_hash=excluded.transcript_hash,source_id=excluded.source_id`, conversationID, commit.SessionID, commit.TranscriptHash, commit.Source.ID); err != nil {
+	updated, err := affectedRows(ctx, transaction, `INSERT INTO digested_conversations(provider,conversation_id,session_id,transcript_hash,source_id) VALUES(?,?,?,?,?)
+ON CONFLICT(provider,conversation_id) DO UPDATE SET transcript_hash=excluded.transcript_hash,source_id=excluded.source_id
+WHERE digested_conversations.session_id=excluded.session_id`, provider, conversationID, commit.SessionID, commit.TranscriptHash, commit.Source.ID)
+	if err != nil {
 		return err
 	}
-	if _, err := transaction.ExecContext(ctx, `INSERT INTO digested_sessions(session_id,transcript_hash,created_at) VALUES(?,?,?)
-ON CONFLICT(session_id) DO UPDATE SET transcript_hash=excluded.transcript_hash,created_at=excluded.created_at`, commit.SessionID, commit.TranscriptHash, now); err != nil {
+	if updated != 1 {
+		return fmt.Errorf("conversation %q already belongs to another %s session", conversationID, provider)
+	}
+	if _, err := transaction.ExecContext(ctx, `INSERT INTO digested_sessions(provider,session_id,transcript_hash,created_at) VALUES(?,?,?,?)
+ON CONFLICT(provider,session_id) DO UPDATE SET transcript_hash=excluded.transcript_hash,created_at=excluded.created_at`, provider, commit.SessionID, commit.TranscriptHash, now); err != nil {
 		return err
 	}
 	return transaction.Commit()
@@ -543,14 +410,14 @@ WHERE superseded_by=? AND NOT EXISTS (
 	JOIN knowledge_sources AS related ON related.id=dependent.origin_id
 	WHERE winner.source_id=dependent.superseded_by
 	  AND prior.kind=related.kind AND (
-	    (prior.kind='session' AND prior.provider=related.provider AND (prior.source_key=related.source_key OR related.source_key=(SELECT session_id FROM digested_conversations WHERE conversation_id=prior.source_key)))
+	    (prior.kind='session' AND prior.provider=related.provider AND (prior.source_key=related.source_key OR related.source_key=(SELECT session_id FROM digested_conversations WHERE provider=prior.provider AND conversation_id=prior.source_key)))
 	 OR (prior.kind<>'session' AND prior.source_key=related.source_key AND prior.project=related.project)
 	  )
 ) AND NOT EXISTS (
  SELECT 1 FROM docs AS winner JOIN knowledge_sources AS prior ON prior.id=winner.origin_id
  WHERE winner.source_id=dependent.superseded_by AND dependent.origin_id='' AND prior.kind='session'
-   AND json_extract(dependent.metadata,'$.session_id')=(SELECT session_id FROM digested_conversations WHERE conversation_id=prior.source_key)
-   AND COALESCE(json_extract(dependent.metadata,'$.agent_source'),prior.provider)=prior.provider
+   AND json_extract(dependent.metadata,'$.session_id')=(SELECT session_id FROM digested_conversations WHERE provider=prior.provider AND conversation_id=prior.source_key)
+   AND COALESCE(json_extract(dependent.metadata,'$.agent_source'),'')=prior.provider
 )`, id); err != nil {
 			return err
 		}
@@ -698,6 +565,9 @@ func migrateSchema(database *sql.DB) error {
 		return err
 	}
 	if _, err := database.Exec(`UPDATE recall_results SET selected_rank=rank WHERE status='selected' AND selected_rank=0`); err != nil {
+		return err
+	}
+	if err := migrateSessionIdentity(database); err != nil {
 		return err
 	}
 	_, err = database.Exec(`CREATE INDEX IF NOT EXISTS docs_status_scope_project ON docs(status,scope,project);

@@ -5,7 +5,10 @@ import (
 	"errors"
 )
 
-var ErrNotFound = errors.New("not found")
+var (
+	ErrNotFound         = errors.New("not found")
+	ErrAmbiguousSession = errors.New("ambiguous session ID")
+)
 
 type Scope string
 
@@ -60,7 +63,7 @@ type Supersession struct {
 }
 
 type SessionCommit struct {
-	CaptureOnly bool
+	CaptureOnly    bool
 	ConversationID string
 	SessionID      string
 	TranscriptHash string
@@ -95,6 +98,16 @@ type Statistics struct {
 	Projects          int `json:"projects"`
 }
 
+type SessionKey struct {
+	ID, Provider string
+}
+
+type SessionSelection struct {
+	ID string
+	// A nil provider searches all providers. An empty provider selects unattributed legacy data.
+	Provider *string
+}
+
 type Session struct {
 	ID                string     `json:"id"`
 	Provider          string     `json:"provider,omitempty"`
@@ -110,6 +123,7 @@ type Session struct {
 
 type ForgetResult struct {
 	SessionID          string `json:"session_id"`
+	Provider           string `json:"provider,omitempty"`
 	RemovedSources     int    `json:"removed_sources"`
 	RemovedRecords     int    `json:"removed_records"`
 	ReactivatedRecords int    `json:"reactivated_records"`
@@ -154,16 +168,15 @@ type Repository interface {
 	Documents(context.Context) ([]Document, error)
 	ProjectContext(context.Context, string, int) ([]Document, error)
 	UpdateEmbedding(context.Context, string, string, []float32) error
-	HasSession(context.Context, string, string) (bool, error)
-	HasConversationSource(context.Context, string, string) (bool, error)
+	HasConversationSource(ctx context.Context, provider, conversationID, sourceID string) (bool, error)
 	CommitSession(context.Context, SessionCommit) error
 	HasSource(context.Context, string) (bool, error)
 	CommitSource(context.Context, SourceCommit) error
 	Sources(context.Context) ([]Source, error)
 	Statistics(context.Context) (Statistics, error)
 	Sessions(context.Context) ([]Session, error)
-	Session(context.Context, string) (Session, error)
-	ForgetSession(context.Context, string) (ForgetResult, error)
+	Session(context.Context, SessionSelection) (Session, error)
+	ForgetSession(context.Context, SessionSelection) (ForgetResult, error)
 	RecordRecall(context.Context, RecallEvent) error
 	RecallEvents(context.Context) ([]RecallEvent, error)
 	RecallEvent(context.Context, string) (RecallEvent, error)

@@ -16,7 +16,7 @@ func TestSessionProjectChangeLegacyAndCaptureUpdate(t *testing.T) {
 		return knowledge.SessionCommit{ConversationID: key, SessionID: session, TranscriptHash: id, Source: s, Documents: []knowledge.Document{{Source: "transcripts", SourceID: id, Scope: knowledge.ScopeGlobal, Metadata: map[string]any{"transcript_hash": id}}}}
 	}
 	legacy := commit("legacy", "session", "session", "codex", "old")
-	other := commit("other", "other", "session", "claude", "old")
+	other := commit("other", "conversation", "session", "claude", "old")
 	for _, c := range []knowledge.SessionCommit{legacy, other, commit("new", "conversation", "session", "codex", "new")} {
 		if err := repo.CommitSession(ctx, c); err != nil {
 			t.Fatal(err)
@@ -46,10 +46,17 @@ func TestSessionProjectChangeLegacyAndCaptureUpdate(t *testing.T) {
 			t.Fatal(d.Metadata)
 		}
 	}
-	s, err := repo.Session(ctx, "session")
+	provider := "codex"
+	s, err := repo.Session(ctx, knowledge.SessionSelection{ID: "session", Provider: &provider})
 	if err != nil || s.TranscriptHash != "raw-new" {
 		t.Fatalf("session=%#v err=%v", s, err)
 	}
+	provider = "claude"
+	otherSession, err := repo.Session(ctx, knowledge.SessionSelection{ID: "session", Provider: &provider})
+	if err != nil || otherSession.TranscriptHash != "other" || len(otherSession.Documents) != 1 {
+		t.Fatalf("other session=%#v err=%v", otherSession, err)
+	}
+
 	refresh.Source.ID = "missing"
 	if err := repo.CommitSession(ctx, refresh); err == nil {
 		t.Fatal("accepted stale capture")
@@ -69,7 +76,7 @@ func TestSessionMetadataUsesCurrentConversationSource(t *testing.T) {
 	}
 	check := func(provider, project string, versions int) {
 		t.Helper()
-		one, err := repo.Session(ctx, "s")
+		one, err := repo.Session(ctx, knowledge.SessionSelection{ID: "s"})
 		if err != nil || one.Provider != provider || one.Project != project || one.SourceVersions != versions {
 			t.Fatalf("session=%#v err=%v", one, err)
 		}
@@ -79,16 +86,16 @@ func TestSessionMetadataUsesCurrentConversationSource(t *testing.T) {
 		}
 	}
 	commit("old", "a", "codex", "old", "2030-01-01T00:00:00Z")
-	commit("new", "a", "claude", "new", "2020-01-01T00:00:00Z")
-	check("claude", "new", 2)
+	commit("new", "a", "codex", "new", "2020-01-01T00:00:00Z")
+	check("codex", "new", 2)
 	commit("other", "b", "codex", "other", "2040-01-01T00:00:00Z")
-	check("claude", "new", 3)
+	check("codex", "new", 3)
 	// Migrated databases may not have current source references.
 	if _, err := repo.database.ExecContext(ctx, `UPDATE digested_conversations SET source_id='' WHERE session_id='s'`); err != nil {
 		t.Fatal(err)
 	}
 	check("codex", "other", 3)
-	result, err := repo.ForgetSession(ctx, "s")
+	result, err := repo.ForgetSession(ctx, knowledge.SessionSelection{ID: "s"})
 	if err != nil || result.RemovedSources != 3 {
 		t.Fatalf("forget=%#v err=%v", result, err)
 	}

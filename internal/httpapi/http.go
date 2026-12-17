@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +23,7 @@ import (
 type Memory interface {
 	Bootstrap(context.Context, memory.ContextRequest) memory.BootstrapResult
 	Recall(context.Context, memory.ContextRequest, memory.RecallPolicy) (memory.RecallResult, bool)
-	ResetContext(string)
+	ResetContext(knowledge.SessionKey)
 }
 
 type Conversations interface {
@@ -42,8 +43,8 @@ type Ingest interface {
 type Repository interface {
 	Statistics(context.Context) (knowledge.Statistics, error)
 	Sessions(context.Context) ([]knowledge.Session, error)
-	Session(context.Context, string) (knowledge.Session, error)
-	ForgetSession(context.Context, string) (knowledge.ForgetResult, error)
+	Session(context.Context, knowledge.SessionSelection) (knowledge.Session, error)
+	ForgetSession(context.Context, knowledge.SessionSelection) (knowledge.ForgetResult, error)
 	RecallEvents(context.Context) ([]knowledge.RecallEvent, error)
 	RecallEvent(context.Context, string) (knowledge.RecallEvent, error)
 	SetRecallFeedback(context.Context, string, int, string) (knowledge.RecallResult, error)
@@ -130,7 +131,7 @@ func (server handler) handleContextReset(writer http.ResponseWriter, request *ht
 		http.Error(writer, "invalid payload", http.StatusBadRequest)
 		return
 	}
-	server.Memory.ResetContext(payload.SessionID)
+	server.Memory.ResetContext(knowledge.SessionKey{ID: payload.SessionID, Provider: payload.Source})
 	writeJSON(writer, map[string]bool{"reset": true})
 }
 
@@ -161,30 +162,59 @@ func (server handler) handleSessions(writer http.ResponseWriter, request *http.R
 	writeJSON(writer, sessions)
 }
 
+func readSessionSelection(writer http.ResponseWriter, request *http.Request) (knowledge.SessionSelection, bool) {
+	selection := knowledge.SessionSelection{ID: request.PathValue("id")}
+	query, err := url.ParseQuery(request.URL.RawQuery)
+	if err != nil {
+		http.Error(writer, "invalid session query", http.StatusBadRequest)
+		return selection, false
+	}
+	providers := query["provider"]
+	if len(providers) > 1 {
+		http.Error(writer, "specify only one provider", http.StatusBadRequest)
+		return selection, false
+	}
+	if len(providers) == 1 {
+		selection.Provider = &providers[0]
+	}
+	return selection, true
+}
+
 func (server handler) handleSession(writer http.ResponseWriter, request *http.Request) {
-	session, err := server.Repository.Session(request.Context(), request.PathValue("id"))
-	if errors.Is(err, knowledge.ErrNotFound) {
-		http.Error(writer, "session not found", http.StatusNotFound)
+	selection, ok := readSessionSelection(writer, request)
+	if !ok {
 		return
 	}
+	session, err := server.Repository.Session(request.Context(), selection)
 	if err != nil {
-		http.Error(writer, err.Error(), http.StatusInternalServerError)
+		writeSessionError(writer, err)
 		return
 	}
 	writeJSON(writer, session)
 }
 
 func (server handler) handleForgetSession(writer http.ResponseWriter, request *http.Request) {
-	result, err := server.Repository.ForgetSession(request.Context(), request.PathValue("id"))
-	if errors.Is(err, knowledge.ErrNotFound) {
-		http.Error(writer, "session not found", http.StatusNotFound)
+	selection, ok := readSessionSelection(writer, request)
+	if !ok {
 		return
 	}
+	result, err := server.Repository.ForgetSession(request.Context(), selection)
 	if err != nil {
-		http.Error(writer, err.Error(), http.StatusInternalServerError)
+		writeSessionError(writer, err)
 		return
 	}
 	writeJSON(writer, result)
+}
+
+func writeSessionError(writer http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, knowledge.ErrNotFound):
+		http.Error(writer, "session not found", http.StatusNotFound)
+	case errors.Is(err, knowledge.ErrAmbiguousSession):
+		http.Error(writer, "multiple providers use this session ID. Specify a provider.", http.StatusConflict)
+	default:
+		http.Error(writer, err.Error(), http.StatusInternalServerError)
+	}
 }
 
 func (server handler) handleRecalls(writer http.ResponseWriter, request *http.Request) {
@@ -276,7 +306,7 @@ func (server handler) handleDigest(writer http.ResponseWriter, request *http.Req
 		SessionID: payload.SessionID, Project: memory.ProjectName(payload.CWD),
 	}
 	err := server.Capture.Submit(request.Context(), capture, func(snapshot conversation.Conversation) error {
-		server.Memory.ResetContext(payload.SessionID)
+		server.Memory.ResetContext(knowledge.SessionKey{ID: snapshot.SessionID, Provider: snapshot.Origin})
 		return server.Conversations.EnqueueConversation(snapshot)
 	})
 	if err != nil {

@@ -72,7 +72,7 @@ func TestStructuredBootstrapExposesBoundedPartialDocument(t *testing.T) {
 		t.Fatal("limit exceeded")
 	}
 	hits := []knowledge.Hit{{Doc: docs[0]}, {Doc: docs[1]}, {Doc: docs[2]}}
-	claimed, suppressed := s.claimRecallHits("s", hits)
+	claimed, suppressed := s.claimRecallHits(knowledge.SessionKey{ID: "s"}, hits)
 	if len(claimed) != 2 || !suppressed[contextKey(docs[0])] || suppressed[contextKey(docs[1])] || suppressed[contextKey(docs[2])] {
 		t.Fatalf("claims %#v suppressed %#v", claimed, suppressed)
 	}

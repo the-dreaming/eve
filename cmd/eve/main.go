@@ -230,25 +230,11 @@ func sessionsCommand(arguments []string, output io.Writer) error {
 		return errors.New("usage: eve sessions list|show|forget")
 	}
 	action := arguments[0]
-	remaining, asJSON, err := jsonCommandArguments(arguments[1:])
+	selection, asJSON, err := sessionCommandArguments(action, arguments[1:])
 	if err != nil {
-		return errors.New("run `eve help sessions` for usage")
+		return err
 	}
-	sessionID := ""
-	switch action {
-	case "list":
-		if len(remaining) != 0 {
-			return errors.New("usage: eve sessions list [--json]")
-		}
-	case "show", "forget":
-		if len(remaining) != 1 {
-			return fmt.Errorf("usage: eve sessions %s <session-id> [--json]", action)
-		}
-		sessionID = remaining[0]
-	default:
-		return fmt.Errorf("unknown sessions action %q", action)
-	}
-	body, err := platform.RequestSessions(action, sessionID, settings.ListenAddress)
+	body, err := platform.RequestSessions(action, selection, settings.ListenAddress)
 	if err != nil {
 		return err
 	}
@@ -280,9 +266,51 @@ func sessionsCommand(arguments []string, output io.Writer) error {
 		if err := json.Unmarshal(body, &result); err != nil {
 			return err
 		}
-		fmt.Fprintf(output, "Forgot session %s: removed %d source versions, %d records, and %d recall events; reactivated %d records.\n", result.SessionID, result.RemovedSources, result.RemovedRecords, result.RemovedRecalls, result.ReactivatedRecords)
+		fmt.Fprintf(output, "Forgot session %s (provider=%s): removed %d source versions, %d records, and %d recall events; reactivated %d records.\n", result.SessionID, valueOrDash(result.Provider), result.RemovedSources, result.RemovedRecords, result.RemovedRecalls, result.ReactivatedRecords)
 	}
 	return nil
+}
+
+func sessionCommandArguments(action string, arguments []string) (knowledge.SessionSelection, bool, error) {
+	var selection knowledge.SessionSelection
+	var positional []string
+	for index := 0; index < len(arguments); index++ {
+		argument := arguments[index]
+		name, value, assigned := strings.Cut(argument, "=")
+		if name != "--provider" {
+			positional = append(positional, argument)
+			continue
+		}
+		if selection.Provider != nil {
+			return selection, false, errors.New("duplicate --provider")
+		}
+		if !assigned {
+			index++
+			if index >= len(arguments) || strings.HasPrefix(arguments[index], "--") {
+				return selection, false, errors.New("provide a value for --provider")
+			}
+			value = arguments[index]
+		}
+		selection.Provider = &value
+	}
+	remaining, asJSON, err := jsonCommandArguments(positional)
+	if err != nil {
+		return selection, false, err
+	}
+	switch action {
+	case "list":
+		if len(remaining) != 0 || selection.Provider != nil {
+			return selection, false, errors.New("usage: eve sessions list [--json]")
+		}
+	case "show", "forget":
+		if len(remaining) != 1 {
+			return selection, false, fmt.Errorf("usage: eve sessions %s <session-id> [--provider <name>] [--json]", action)
+		}
+		selection.ID = remaining[0]
+	default:
+		return selection, false, fmt.Errorf("unknown sessions action %q", action)
+	}
+	return selection, asJSON, nil
 }
 
 func writeSession(output io.Writer, session knowledge.Session) {
@@ -719,12 +747,14 @@ are searched by default; --project overrides that project name.
 `,
 		"sessions": `Usage:
   eve sessions list [--json]
-  eve sessions show <session-id> [--json]
-  eve sessions forget <session-id> [--json]
+  eve sessions show <session-id> [--provider <name>] [--json]
+  eve sessions forget <session-id> [--provider <name>] [--json]
 
 List and inspect digested sessions and their preserved source versions and
 knowledge records. Forget removes one session transactionally and reactivates
 records that were superseded by knowledge from the forgotten session.
+Use --provider when multiple agents share the same session ID.
+Use --provider= to select unattributed legacy sessions.
 `,
 		"recalls": `Usage:
   eve recalls list [--json]

@@ -33,7 +33,7 @@ type Service struct {
 	embedder    QueryEmbedder
 	retriever   Explainer
 	contextLock sync.Mutex
-	contextSeen map[string]map[string]bool
+	contextSeen map[knowledge.SessionKey]map[string]bool
 }
 
 func New(repository Repository, embedder QueryEmbedder, retriever Explainer) *Service {
@@ -41,12 +41,16 @@ func New(repository Repository, embedder QueryEmbedder, retriever Explainer) *Se
 		repository:  repository,
 		embedder:    embedder,
 		retriever:   retriever,
-		contextSeen: make(map[string]map[string]bool),
+		contextSeen: make(map[knowledge.SessionKey]map[string]bool),
 	}
 }
 
 type ContextRequest struct {
 	SessionID, Source, Project, CWD, Prompt string
+}
+
+func (request ContextRequest) sessionKey() knowledge.SessionKey {
+	return knowledge.SessionKey{ID: request.SessionID, Provider: request.Source}
 }
 
 type ContextEntry struct {
@@ -67,7 +71,8 @@ type RecallPolicy struct {
 }
 
 func (service *Service) Bootstrap(parent context.Context, payload ContextRequest) BootstrapResult {
-	service.ResetContext(payload.SessionID)
+	session := payload.sessionKey()
+	service.ResetContext(session)
 	project := strings.TrimSpace(payload.Project)
 	if project == "" && strings.TrimSpace(payload.CWD) != "" {
 		project = ProjectName(payload.CWD)
@@ -89,7 +94,7 @@ func (service *Service) Bootstrap(parent context.Context, payload ContextRequest
 			injectedKeys = append(injectedKeys, contextKey(entry.Document))
 		}
 	}
-	service.replaceSessionContext(payload.SessionID, injectedKeys)
+	service.replaceSessionContext(session, injectedKeys)
 	return result
 }
 
@@ -121,7 +126,7 @@ func (service *Service) Recall(parent context.Context, payload ContextRequest, p
 	hits := explanation.Selected
 	suppressed := make(map[string]bool)
 	if policy.Deduplicate && strings.TrimSpace(payload.SessionID) != "" {
-		hits, suppressed = service.claimRecallHits(payload.SessionID, hits)
+		hits, suppressed = service.claimRecallHits(payload.sessionKey(), hits)
 	}
 	if policy.Audit && strings.TrimSpace(payload.SessionID) != "" {
 		service.recordRecall(ctx, payload, query, project, explanation, hits, suppressed)

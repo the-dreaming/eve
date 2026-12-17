@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"eve/internal/api"
+	"eve/internal/knowledge"
 )
 
 func AppDataDir() (string, error) {
@@ -283,11 +284,14 @@ func RequestSearch(query, project, listenAddress string, output io.Writer) error
 	return nil
 }
 
-func RequestSessions(action, sessionID, listenAddress string) ([]byte, error) {
+func RequestSessions(action string, selection knowledge.SessionSelection, listenAddress string) ([]byte, error) {
 	path := "sessions"
 	method := http.MethodGet
-	if sessionID != "" {
-		path += "/" + url.PathEscape(sessionID)
+	if selection.ID != "" {
+		path += "/" + url.PathEscape(selection.ID)
+	}
+	if selection.Provider != nil {
+		path += "?" + url.Values{"provider": {*selection.Provider}}.Encode()
 	}
 	if action == "forget" {
 		method = http.MethodDelete

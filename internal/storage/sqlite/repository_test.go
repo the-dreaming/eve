@@ -29,12 +29,12 @@ func TestConversationCommitAcceptsEditedSnapshots(t *testing.T) {
 		if err := repo.CommitSession(ctx, commit); err != nil {
 			t.Fatal(err)
 		}
-		current, err := repo.HasConversationSource(ctx, "conversation", commit.Source.ID)
+		current, err := repo.HasConversationSource(ctx, "", "conversation", commit.Source.ID)
 		if err != nil || !current {
 			t.Fatalf("current source=%v err=%v", current, err)
 		}
 	}
-	current, err := repo.HasConversationSource(ctx, "conversation", "old")
+	current, err := repo.HasConversationSource(ctx, "", "conversation", "old")
 	if err != nil || current {
 		t.Fatalf("historical source reported current=%v err=%v", current, err)
 	}
@@ -261,16 +261,16 @@ func TestSQLiteRepositorySessionDeduplicationAndScopedRetirement(t *testing.T) {
 		}
 	}
 
-	if done, err := repo.HasSession(ctx, "s1", "hash-a"); err != nil || done {
+	if done, err := repo.HasConversationCapture(ctx, "", "s1", "hash-a"); err != nil || done {
 		t.Fatalf("unmarked session done=%v err=%v", done, err)
 	}
 	if err := repo.CommitSession(ctx, knowledge.SessionCommit{SessionID: "s1", TranscriptHash: "hash-a", Source: testSource("s1-source", "session", "s1")}); err != nil {
 		t.Fatal(err)
 	}
-	if done, err := repo.HasSession(ctx, "s1", "hash-a"); err != nil || !done {
+	if done, err := repo.HasConversationCapture(ctx, "", "s1", "hash-a"); err != nil || !done {
 		t.Fatalf("marked session done=%v err=%v", done, err)
 	}
-	if done, err := repo.HasSession(ctx, "s1", "hash-b"); err != nil || done {
+	if done, err := repo.HasConversationCapture(ctx, "", "s1", "hash-b"); err != nil || done {
 		t.Fatalf("changed transcript done=%v err=%v", done, err)
 	}
 
@@ -385,7 +385,7 @@ func TestSessionsInspectAndForgetTransactionally(t *testing.T) {
 	if err != nil || len(sessions) != 2 {
 		t.Fatalf("sessions=%#v err=%v", sessions, err)
 	}
-	detail, err := repo.Session(ctx, "new-session")
+	detail, err := repo.Session(ctx, knowledge.SessionSelection{ID: "new-session"})
 	if err != nil || detail.Provider != "claude" || detail.Project != "eve" || detail.SourceVersions != 1 || detail.ActiveRecords != 1 || len(detail.Documents) != 1 || detail.Documents[0].OriginID != "new-source" {
 		t.Fatalf("detail=%#v err=%v", detail, err)
 	}
@@ -405,7 +405,7 @@ func TestSessionsInspectAndForgetTransactionally(t *testing.T) {
 		t.Fatalf("cut candidate accepted feedback: %v", err)
 	}
 
-	forgotten, err := repo.ForgetSession(ctx, "new-session")
+	forgotten, err := repo.ForgetSession(ctx, knowledge.SessionSelection{ID: "new-session"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,13 +416,13 @@ func TestSessionsInspectAndForgetTransactionally(t *testing.T) {
 	if err != nil || len(documents) != 1 || documents[0].SourceID != "old-record" || documents[0].Status != knowledge.StatusActive || documents[0].SupersededBy != "" {
 		t.Fatalf("documents=%#v err=%v", documents, err)
 	}
-	if _, err := repo.Session(ctx, "new-session"); !errors.Is(err, knowledge.ErrNotFound) {
+	if _, err := repo.Session(ctx, knowledge.SessionSelection{ID: "new-session"}); !errors.Is(err, knowledge.ErrNotFound) {
 		t.Fatalf("forgotten session err=%v", err)
 	}
 	if _, err := repo.RecallEvent(ctx, "recall-one"); !errors.Is(err, knowledge.ErrNotFound) {
 		t.Fatalf("forgotten recall err=%v", err)
 	}
-	if _, err := repo.ForgetSession(ctx, "new-session"); !errors.Is(err, knowledge.ErrNotFound) {
+	if _, err := repo.ForgetSession(ctx, knowledge.SessionSelection{ID: "new-session"}); !errors.Is(err, knowledge.ErrNotFound) {
 		t.Fatalf("second forget err=%v", err)
 	}
 }

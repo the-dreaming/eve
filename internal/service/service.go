@@ -15,7 +15,7 @@ const defaultQueueCapacity = 32
 
 type Repository interface {
 	HasSource(context.Context, string) (bool, error)
-	HasConversationSource(context.Context, string, string) (bool, error)
+	HasConversationSource(ctx context.Context, provider, conversationID, sourceID string) (bool, error)
 	Documents(context.Context) ([]knowledge.Document, error)
 	CommitSource(context.Context, knowledge.SourceCommit) error
 	CommitSession(context.Context, knowledge.SessionCommit) error

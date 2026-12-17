@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"eve/internal/conversation"
+	"eve/internal/knowledge"
 	"strings"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func TestDigestRefreshesRawCaptureWithoutExtractionOrChronologyChange(t *testing
 	if err := svc.Digest(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	s, err := repo.Session(ctx, "s")
+	s, err := repo.Session(ctx, knowledge.SessionSelection{ID: "s"})
 	if err != nil {
 		t.Fatal(err)
 	}

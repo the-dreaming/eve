@@ -13,13 +13,7 @@ CREATE TABLE IF NOT EXISTS knowledge_sources (
  project TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL,
  content_hash TEXT NOT NULL, created_at TEXT NOT NULL,
  UNIQUE(kind,source_key,content_hash,provider,project));
-CREATE TABLE IF NOT EXISTS digested_sessions (
- session_id TEXT PRIMARY KEY, transcript_hash TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS digested_conversations (
- conversation_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, transcript_hash TEXT NOT NULL,
- source_id TEXT NOT NULL DEFAULT '');
-CREATE INDEX IF NOT EXISTS conversations_session ON digested_conversations(session_id);
-CREATE TABLE IF NOT EXISTS recall_events (
+` + sessionTables + `CREATE TABLE IF NOT EXISTS recall_events (
  id TEXT PRIMARY KEY, session_id TEXT NOT NULL DEFAULT '', source TEXT NOT NULL,
  project TEXT NOT NULL DEFAULT '', prompt TEXT NOT NULL, created_at TEXT NOT NULL,
  score_cutoff REAL NOT NULL DEFAULT 0, lexical_cutoff REAL NOT NULL DEFAULT 0);
@@ -37,3 +31,11 @@ CREATE INDEX IF NOT EXISTS docs_source ON docs(source);
 CREATE INDEX IF NOT EXISTS docs_kind ON docs(kind);
 CREATE INDEX IF NOT EXISTS docs_scope_project ON docs(scope,project);
 CREATE INDEX IF NOT EXISTS recall_events_session ON recall_events(session_id,created_at);`
+
+const sessionTables = `CREATE TABLE IF NOT EXISTS digested_sessions (
+ provider TEXT NOT NULL, session_id TEXT NOT NULL, transcript_hash TEXT NOT NULL, created_at TEXT NOT NULL,
+ PRIMARY KEY(provider, session_id));
+CREATE TABLE IF NOT EXISTS digested_conversations (
+ provider TEXT NOT NULL, conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, transcript_hash TEXT NOT NULL,
+ source_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(provider, conversation_id));
+`

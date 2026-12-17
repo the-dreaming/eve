@@ -43,7 +43,7 @@ func TestBootstrapPartialHeaderMatchesStructuredFields(t *testing.T) {
 			if !strings.HasSuffix(strings.TrimSuffix(full, bootstrapContextFooter), visible) || utf8.RuneCountInString(full) > maximumBootstrapContentLength {
 				t.Fatalf("incorrect rendered boundary %q", visible)
 			}
-			claimed, _ := s.claimRecallHits("s", []knowledge.Hit{{Doc: first}, {Doc: second}})
+			claimed, _ := s.claimRecallHits(knowledge.SessionKey{ID: "s"}, []knowledge.Hit{{Doc: first}, {Doc: second}})
 			if len(claimed) != 1 || claimed[0].Doc.SourceID != "second" {
 				t.Fatalf("claims %#v", claimed)
 			}

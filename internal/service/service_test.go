@@ -729,7 +729,7 @@ func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if done, err := repo.HasSession(ctx, firstConversation.ID, sourceHash(firstData)); err != nil || !done {
+	if done, err := repo.HasConversationCapture(ctx, firstConversation.Origin, firstConversation.ID, sourceHash(firstData)); err != nil || !done {
 		t.Fatalf("previous transcript hash was not preserved: done=%v err=%v", done, err)
 	}
 }
@@ -833,7 +833,7 @@ func TestDigestShortTranscriptClearsOldSessionWithoutLoadingModel(t *testing.T) 
 	repo := openTestRepository(t)
 	if err := repo.Upsert(ctx, knowledge.Document{
 		Source: "transcripts", SourceID: "old", Title: "old", Content: "old session knowledge",
-		Scope: knowledge.ScopeProject, Project: "eve", Metadata: map[string]any{"session_id": "short-session"}, Vector: []float32{1, 0},
+		Scope: knowledge.ScopeProject, Project: "eve", Metadata: map[string]any{"session_id": "short-session", "agent_source": "codex"}, Vector: []float32{1, 0},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -862,7 +862,7 @@ func TestDigestShortTranscriptClearsOldSessionWithoutLoadingModel(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if done, err := repo.HasSession(ctx, shortConversation.ID, sourceHash(data)); err != nil || !done {
+	if done, err := repo.HasConversationCapture(ctx, shortConversation.Origin, shortConversation.ID, sourceHash(data)); err != nil || !done {
 		t.Fatalf("short session not marked: done=%v err=%v", done, err)
 	}
 }
@@ -1130,7 +1130,7 @@ func TestDigestDistinctNormalizedConversationsInOneSession(t *testing.T) {
 	if err := svc.Digest(ctx, b); err != nil {
 		t.Fatal(err)
 	}
-	session, err := repo.Session(ctx, "shared")
+	session, err := repo.Session(ctx, knowledge.SessionSelection{ID: "shared"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1142,7 +1142,7 @@ func TestDigestDistinctNormalizedConversationsInOneSession(t *testing.T) {
 	if err := svc.Digest(ctx, a); err != nil {
 		t.Fatal(err)
 	}
-	session, err = repo.Session(ctx, "shared")
+	session, err = repo.Session(ctx, knowledge.SessionSelection{ID: "shared"})
 	if err != nil || len(session.Sources) != 3 {
 		t.Fatalf("session=%#v err=%v", session, err)
 	}
@@ -1151,12 +1151,12 @@ func TestDigestDistinctNormalizedConversationsInOneSession(t *testing.T) {
 		if id == "conversation-a" {
 			hash = "changed"
 		}
-		ok, err := repo.HasSession(ctx, id, hash)
+		ok, err := repo.HasConversationCapture(ctx, "future", id, hash)
 		if err != nil || !ok {
 			t.Fatalf("%s: %v %v", id, ok, err)
 		}
 	}
-	if _, err := repo.ForgetSession(ctx, "shared"); err != nil {
+	if _, err := repo.ForgetSession(ctx, knowledge.SessionSelection{ID: "shared"}); err != nil {
 		t.Fatal(err)
 	}
 	sources, err := repo.Sources(ctx)
