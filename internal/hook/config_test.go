@@ -5,7 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"eve/internal/agent"
 )
+
+func testAdapter(source, configPath, eventField string) *Adapter {
+	return NewAdapter(Profile{Source: source, ConfigPath: configPath, EventField: eventField, DefaultOperation: agent.Recall, Bindings: []Binding{
+		{Event: "PreCompact", Operation: agent.Reset, HostTimeoutSeconds: 2},
+		{Event: "SessionStart", Operation: agent.Bootstrap, HostTimeoutSeconds: 4},
+		{Event: "SessionEnd", Operation: agent.Digest, HostTimeoutSeconds: 12},
+		{Event: "UserPromptSubmit", Operation: agent.Recall, HostTimeoutSeconds: 4},
+	}})
+}
 
 func readHookConfig(t *testing.T, path string) map[string]any {
 	t.Helper()
@@ -59,10 +70,10 @@ func TestMergeHookFilePreservesUnrelatedHooksAndIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 	exe := "/Applications/Eve Tools/eve"
-	if err := MergeConfig(path, exe, "codex"); err != nil {
+	if err := testAdapter("codex", "", "event").mergeConfig(path, exe); err != nil {
 		t.Fatal(err)
 	}
-	if err := MergeConfig(path, exe, "codex"); err != nil {
+	if err := testAdapter("codex", "", "event").mergeConfig(path, exe); err != nil {
 		t.Fatal(err)
 	}
 
@@ -112,7 +123,7 @@ func TestMergeHookFilePreservesUnrelatedHooksAndIsIdempotent(t *testing.T) {
 func TestMergeHookFileCreatesConfigAndRejectsInvalidJSON(t *testing.T) {
 	dir := t.TempDir()
 	created := filepath.Join(dir, "new", "hooks.json")
-	if err := MergeConfig(created, "/usr/local/bin/eve", "claude"); err != nil {
+	if err := testAdapter("claude", "", "hook_event_name").mergeConfig(created, "/usr/local/bin/eve"); err != nil {
 		t.Fatal(err)
 	}
 	root := readHookConfig(t, created)
@@ -124,7 +135,7 @@ func TestMergeHookFileCreatesConfigAndRejectsInvalidJSON(t *testing.T) {
 	if err := os.WriteFile(invalid, []byte(`{"hooks":`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := MergeConfig(invalid, "/usr/local/bin/eve", "claude"); err == nil {
+	if err := testAdapter("claude", "", "hook_event_name").mergeConfig(invalid, "/usr/local/bin/eve"); err == nil {
 		t.Fatal("invalid JSON hook config was accepted")
 	}
 }
@@ -135,7 +146,7 @@ func TestRemoveConfigRemovesOnlyEveHooks(t *testing.T) {
 	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := RemoveConfig(path, "codex"); err != nil {
+	if err := testAdapter("codex", "", "event").removeConfig(path, ""); err != nil {
 		t.Fatal(err)
 	}
 	root := readHookConfig(t, path)
@@ -156,7 +167,7 @@ func TestRemoveConfigRemovesOnlyEveHooks(t *testing.T) {
 
 func TestInspectConfigurationReportsBothHooks(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	adapter := testAdapter("codex", ".codex/hooks.json", "event")
 	path := filepath.Join(home, ".codex", "hooks.json")
 	executable := filepath.Join(home, "bin", "eve")
 	if err := os.MkdirAll(filepath.Dir(executable), 0700); err != nil {
@@ -165,30 +176,62 @@ func TestInspectConfigurationReportsBothHooks(t *testing.T) {
 	if err := os.WriteFile(executable, []byte("binary"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := MergeConfig(path, executable, "codex"); err != nil {
+	if err := adapter.mergeConfig(path, executable); err != nil {
 		t.Fatal(err)
 	}
-	state, err := InspectConfiguration("codex")
+	state, err := adapter.Inspect(home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.SessionBootstrap || !state.ContextReset || !state.PromptRecall || !state.SessionDigest || !state.ExecutableOK || state.Executable != executable || state.Path != path {
+	if !state.Operations[agent.Bootstrap] || !state.Operations[agent.Reset] || !state.Operations[agent.Recall] || !state.Operations[agent.Digest] || !state.Ready || !state.BridgeExecutableOK || state.BridgeExecutable != executable || state.Path != path {
 		t.Fatalf("configuration state = %#v", state)
 	}
 	if err := os.Remove(executable); err != nil {
 		t.Fatal(err)
 	}
-	state, err = InspectConfiguration("codex")
+	state, err = adapter.Inspect(home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.ExecutableOK {
+	if state.Ready || state.BridgeExecutableOK {
 		t.Fatalf("missing hook executable reported healthy: %#v", state)
 	}
 }
 
 func TestConfigureRejectsMissingExecutable(t *testing.T) {
-	if err := Configure(filepath.Join(t.TempDir(), "missing-eve"), []string{"codex"}); err == nil {
+	home := t.TempDir()
+	if _, err := testAdapter("codex", ".codex/hooks.json", "event").Install(home, filepath.Join(home, "missing-eve")); err == nil {
 		t.Fatal("missing hook executable was accepted")
+	}
+}
+
+func TestAdapterInstallsAndInspectsOnlyDeclaredBindings(t *testing.T) {
+	home := t.TempDir()
+	executable := filepath.Join(home, "eve")
+	if err := os.WriteFile(executable, []byte("binary"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	adapter := NewAdapter(Profile{
+		Source: "test-client", ConfigPath: "agent.json", EventField: "custom-event",
+		Bindings: []Binding{{Event: "BeforeInput", Operation: agent.Recall, HostTimeoutSeconds: 2}},
+	})
+	path, err := adapter.Install(home, executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks := readHookConfig(t, path)["hooks"].(map[string]any)
+	if len(hooks) != 1 || hooks["BeforeInput"] == nil {
+		t.Fatalf("unexpected installed hooks: %#v", hooks)
+	}
+	state, err := adapter.Inspect(home)
+	if err != nil || !state.Ready || len(state.Operations) != 1 || !state.Operations[agent.Recall] {
+		t.Fatalf("installation = %#v, %v", state, err)
+	}
+	if _, err := adapter.Remove(home, executable); err != nil {
+		t.Fatal(err)
+	}
+	state, err = adapter.Inspect(home)
+	if err != nil || state.Ready || state.Operations[agent.Recall] {
+		t.Fatalf("installation after removal = %#v, %v", state, err)
 	}
 }

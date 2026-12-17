@@ -14,7 +14,7 @@ import (
 	"time"
 
 	appconfig "eve/internal/config"
-	"eve/internal/hook"
+	"eve/internal/integrations"
 	"eve/internal/model"
 	"eve/internal/platform"
 	"eve/internal/settings"
@@ -34,8 +34,12 @@ func Run(ctx context.Context, executable string, input io.Reader, output io.Writ
 	if err != nil {
 		return err
 	}
-	for _, integration := range selected.Integrations {
-		if _, err := platform.FindExecutable(integration); err != nil {
+	for _, name := range selected.Integrations {
+		integration, _ := integrations.Lookup(name)
+		if integration.Executable == "" {
+			continue
+		}
+		if _, err := platform.FindExecutable(integration.Executable); err != nil {
 			return fmt.Errorf("selected integration is unavailable: %w", err)
 		}
 	}
@@ -61,7 +65,7 @@ func Run(ctx context.Context, executable string, input io.Reader, output io.Writ
 		return fmt.Errorf("save configuration: %w", err)
 	}
 	fmt.Fprintln(output, "✓ Configuration saved:", configPath)
-	if err := hook.Configure(executable, selected.Integrations); err != nil {
+	if err := integrations.Configure(executable, selected.Integrations, output); err != nil {
 		return fmt.Errorf("configure hooks: %w", err)
 	}
 	serviceStartedAt := time.Now()
@@ -74,7 +78,7 @@ func Run(ctx context.Context, executable string, input io.Reader, output io.Writ
 	if err := platform.WaitHealthy(waitContext, settings.ListenAddress, serviceStartedAt, output); err != nil {
 		return err
 	}
-	fmt.Fprintln(output, "Restart active Codex or Claude Code sessions so they reload the updated hook commands.")
+	fmt.Fprintln(output, "Restart active agent sessions to load the updated integration.")
 	return nil
 }
 
@@ -124,7 +128,7 @@ func uninstallAfterServiceStopped(executable string, purge bool, stopService fun
 		return wrapUninstallError("remove service", err)
 	}
 	var uninstallErrors []error
-	uninstallErrors = append(uninstallErrors, wrapUninstallError("remove hooks", hook.RemoveAll()))
+	uninstallErrors = append(uninstallErrors, wrapUninstallError("remove hooks", integrations.RemoveAll()))
 	if purge {
 		dataDirectory, err := platform.AppDataDir()
 		if err != nil {

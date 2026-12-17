@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"eve/internal/agent"
+	"eve/internal/integrations"
 
 	appconfig "eve/internal/config"
 )
@@ -37,7 +37,7 @@ func askConfiguration(input io.Reader, output io.Writer, current appconfig.Confi
 	}
 
 	fmt.Fprintln(output, "\nIntegrations (enter a comma-separated selection):")
-	for index, definition := range agent.Definitions() {
+	for index, definition := range integrations.Definitions() {
 		fmt.Fprintf(output, "  [%s] %d. %s\n", checkbox(current.Enabled(definition.Name)), index+1, definition.Label)
 	}
 	fmt.Fprintf(output, "Selection [%s]: ", selectionLabel(current.Integrations))
@@ -162,10 +162,10 @@ func checkbox(enabled bool) string {
 	return " "
 }
 
-func selectionLabel(integrations []string) string {
-	labels := make([]string, 0, len(integrations))
-	definitions := agent.Definitions()
-	for _, integration := range integrations {
+func selectionLabel(selected []string) string {
+	labels := make([]string, 0, len(selected))
+	definitions := integrations.Definitions()
+	for _, integration := range selected {
 		for index, definition := range definitions {
 			if definition.Name == integration {
 				labels = append(labels, strconv.Itoa(index+1))
@@ -179,7 +179,7 @@ func selectionLabel(integrations []string) string {
 func parseIntegrations(value string) ([]string, error) {
 	var result []string
 	seen := map[string]bool{}
-	definitions := agent.Definitions()
+	definitions := integrations.Definitions()
 	for _, raw := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool { return r == ',' || r == ' ' }) {
 		name := ""
 		for index, definition := range definitions {

@@ -1,15 +1,19 @@
 package transcript
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"eve/internal/conversation"
 )
 
 func TestNormalizeProvidersAndRejectInvalid(t *testing.T) {
@@ -182,5 +186,44 @@ func TestLiteralTagsRemainEvidence(t *testing.T) {
 				t.Fatalf("%s %q: %#v %v", origin, text, c.Messages, err)
 			}
 		}
+	}
+}
+
+func transcriptDecoder(origin string) LineDecoder {
+	switch origin {
+	case "codex":
+		return DecodeCodex
+	case "claude":
+		return DecodeClaude
+	default:
+		return func([]byte) (MessageRecord, error) {
+			return MessageRecord{}, fmt.Errorf("unsupported transcript origin %q", origin)
+		}
+	}
+}
+
+func ParseTranscript(data []byte, origin, sessionID, project string, fallback time.Time) (conversation.Conversation, error) {
+	request := CaptureRequest{Origin: origin, SessionID: sessionID, Project: project}
+	return parseTranscript(bytes.NewReader(data), request, fallback, transcriptDecoder(origin))
+}
+
+func ReadTranscript(path, origin, sessionID, project string) (conversation.Conversation, error) {
+	return ReadTranscriptContext(context.Background(), path, origin, sessionID, project)
+}
+
+func ReadTranscriptContext(ctx context.Context, path, origin, sessionID, project string) (conversation.Conversation, error) {
+	request := CaptureRequest{Path: path, Origin: origin, SessionID: sessionID, Project: project}
+	return ReadJSONLines(ctx, request, transcriptDecoder(origin))
+}
+
+func TestTranscriptChronologyUsesMessageTimestamp(t *testing.T) {
+	data := []byte("{\"type\":\"event_msg\",\"timestamp\":\"2026-01-02T12:00:00Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\",\"timestamp\":\"2026-01-03T12:00:00Z\"}}\n")
+	captured, err := ParseTranscript(data, "codex", "s", "p", time.Unix(1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := captured.SourceTime
+	if want := "2026-01-03T12:00:00Z"; got.Format(time.RFC3339) != want {
+		t.Fatalf("timestamp=%s want=%s", got, want)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"eve/internal/agent"
 	"eve/internal/knowledge"
 	"eve/internal/platform"
 )
@@ -35,7 +36,7 @@ func TestWriteReportsHealthyRuntimeAndKnowledge(t *testing.T) {
 			Knowledge: knowledge.Statistics{ActiveRecords: 4, SupersededRecords: 2, DigestedSessions: 3, Projects: 1},
 		},
 		Model:        Model{Name: "embedding.gguf", Cached: true, Size: 10 << 20, Pooling: "last"},
-		Integrations: []Integration{{Name: "codex", Selected: true, ExecutableOK: true, HookExecutableOK: true, SessionBootstrap: true, ContextReset: true, PromptRecall: true, SessionDigest: true}},
+		Integrations: []Integration{{Name: "codex", Selected: true, Ready: true, ExecutableOK: true, HookExecutableOK: true, SessionBootstrap: true, ContextReset: true, PromptRecall: true, SessionDigest: true}},
 	}
 	var output bytes.Buffer
 	if err := Write(&output, report, false, false); err != nil {
@@ -99,5 +100,39 @@ func TestGenerationCacheAndReadiness(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Generation") || !strings.Contains(out.String(), "generation.gguf") {
 		t.Fatal(out.String())
+	}
+}
+
+type inspectedInstallation struct{ state agent.Installation }
+
+func (installer inspectedInstallation) Inspect(string) (agent.Installation, error) {
+	return installer.state, nil
+}
+
+func (inspectedInstallation) Install(string, string) (string, error) {
+	return "", nil
+}
+
+func (inspectedInstallation) Remove(string, string) (string, error) {
+	return "", nil
+}
+
+func TestReadinessFollowsInstallerWithSubsetOfOperations(t *testing.T) {
+	definition := agent.Definition{
+		Name: "test-client",
+		Installer: inspectedInstallation{state: agent.Installation{
+			Ready:      true,
+			Operations: map[agent.Operation]bool{agent.Recall: true},
+		}},
+	}
+	integration := inspectIntegration(definition, true)
+	report := Report{
+		Configured: true, Healthy: true,
+		Service: platform.ServiceState{Registered: true, Running: true},
+		Model:   Model{Cached: true}, GenerationModel: Model{Cached: true},
+		Integrations: []Integration{integration},
+	}
+	if !ready(report) || !integration.PromptRecall || integration.ContextReset || integration.SessionBootstrap || integration.SessionDigest {
+		t.Fatalf("unexpected readiness: %#v", integration)
 	}
 }

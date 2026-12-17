@@ -6,88 +6,31 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 
 	"eve/internal/agent"
 )
 
-func Setup(executable string) error {
-	definitions := agent.Definitions()
-	enabled := make([]string, 0, len(definitions))
-	for _, target := range definitions {
-		enabled = append(enabled, target.Name)
-	}
-	return Configure(executable, enabled)
-}
-
-func Configure(executable string, enabled []string) error {
+func (adapter *Adapter) Install(home, executable string) (string, error) {
+	path := filepath.Join(home, adapter.configPath)
 	if err := validateExecutable(executable); err != nil {
-		return err
+		return path, err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	for _, target := range agent.Definitions() {
-		path := filepath.Join(home, target.HookConfigPath)
-		selected := slices.Contains(enabled, target.Name)
-		var configureErr error
-		if selected {
-			configureErr = MergeConfig(path, executable, target.Name)
-		} else {
-			configureErr = RemoveConfig(path, target.Name, executable)
-		}
-		if configureErr != nil {
-			return configureErr
-		}
-		if selected {
-			fmt.Println("Hooks updated:", path)
-		} else {
-			fmt.Println("Hooks removed:", path)
-		}
-	}
-	return nil
+	return path, adapter.mergeConfig(path, executable)
 }
 
-func RemoveAll() error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	for _, target := range agent.Definitions() {
-		path := filepath.Join(home, target.HookConfigPath)
-		if err := RemoveConfig(path, target.Name); err != nil {
-			return err
-		}
-	}
-	return nil
+func (adapter *Adapter) Remove(home, executable string) (string, error) {
+	path := filepath.Join(home, adapter.configPath)
+	return path, adapter.removeConfig(path, executable)
 }
 
-type ConfigurationState struct {
-	Path             string `json:"path"`
-	SessionBootstrap bool   `json:"session_bootstrap"`
-	ContextReset     bool   `json:"context_reset"`
-	PromptRecall     bool   `json:"prompt_recall"`
-	SessionDigest    bool   `json:"session_digest"`
-	Executable       string `json:"executable,omitempty"`
-	ExecutableOK     bool   `json:"executable_ok"`
-}
-
-func InspectConfiguration(source string) (ConfigurationState, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ConfigurationState{}, err
-	}
-	definition, known := agent.Lookup(source)
-	if !known {
-		return ConfigurationState{}, fmt.Errorf("unknown hook source %q", source)
-	}
-	path := filepath.Join(home, definition.HookConfigPath)
-	state := ConfigurationState{Path: path}
+func (adapter *Adapter) Inspect(home string) (agent.Installation, error) {
+	path := filepath.Join(home, adapter.configPath)
+	state := agent.Installation{Path: path, Operations: make(map[agent.Operation]bool)}
 	contents, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
+		state.Problem = "Eve hooks are missing; run `eve setup`"
 		return state, nil
 	}
 	if err != nil {
@@ -98,47 +41,49 @@ func InspectConfiguration(source string) (ConfigurationState, error) {
 		return state, fmt.Errorf("invalid hook config: %s", path)
 	}
 	hooks, _ := root["hooks"].(map[string]any)
-	state.inspectEvents(hooks, source)
-
+	adapter.inspectBindings(hooks, &state)
 	return state, nil
 }
 
-func (state *ConfigurationState) inspectEvents(hooks map[string]any, source string) {
+func (adapter *Adapter) inspectBindings(hooks map[string]any, state *agent.Installation) {
 	var executable string
-	allEventsMatch := true
-	for _, event := range events {
-		path, found := eventEveExecutable(hooks, event, source)
-		switch event {
-		case sessionStart:
-			state.SessionBootstrap = found
-		case preCompact:
-			state.ContextReset = found
-		case promptSubmit:
-			state.PromptRecall = found
-		case sessionEnd:
-			state.SessionDigest = found
+	allInstalled, sameExecutable := true, true
+	for _, binding := range adapter.bindings {
+		path, found := adapter.findCommand(hooks, binding)
+		state.Operations[binding.Operation] = state.Operations[binding.Operation] || found
+		allInstalled = allInstalled && found
+		if !found {
+			continue
 		}
 		if executable == "" {
 			executable = path
 		}
-		allEventsMatch = allEventsMatch && found && path == executable
+		sameExecutable = sameExecutable && path == executable
 	}
-	if allEventsMatch {
-		state.Executable = executable
-		state.ExecutableOK = validateExecutable(executable) == nil
+	if !allInstalled {
+		state.Problem = "Eve hooks are missing; run `eve setup`"
+		return
+	}
+	if sameExecutable {
+		state.BridgeExecutable = executable
+		state.BridgeExecutableOK = validateExecutable(executable) == nil
+	}
+	state.Ready = state.BridgeExecutableOK
+	if !state.Ready {
+		state.Problem = "The hook executable is unavailable; run `eve setup` and restart active client sessions"
 	}
 }
 
-func eventEveExecutable(hooks map[string]any, event hookEvent, source string) (string, bool) {
-	entries, _ := hooks[event.name].([]any)
+func (adapter *Adapter) findCommand(hooks map[string]any, binding Binding) (string, bool) {
+	entries, _ := hooks[binding.Event].([]any)
 	for _, rawEntry := range entries {
 		entry, _ := rawEntry.(map[string]any)
 		children, _ := entry["hooks"].([]any)
 		for _, rawChild := range children {
 			child, _ := rawChild.(map[string]any)
 			command, _ := child["command"].(string)
-			suffix := event.commandSuffix(source)
-			if strings.HasSuffix(command, suffix) && isEveHookCommand(command, source) {
+			suffix := binding.commandSuffix(adapter.source)
+			if strings.HasSuffix(command, suffix) && adapter.isEveHookCommand(command) {
 				executable := strings.TrimSpace(strings.TrimSuffix(command, suffix))
 				return strings.Trim(executable, `"`), true
 			}
@@ -158,7 +103,7 @@ func validateExecutable(path string) error {
 	return nil
 }
 
-func RemoveConfig(path, source string, executables ...string) error {
+func (adapter *Adapter) removeConfig(path, executable string) error {
 	contents, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -178,10 +123,10 @@ func RemoveConfig(path, source string, executables ...string) error {
 	if hooks == nil {
 		return nil
 	}
-	for _, executable := range executables {
-		removeExecutableHooks(hooks, executable)
+	if executable != "" {
+		adapter.removeExecutableHooks(hooks, executable)
 	}
-	removeEveHooks(hooks, source)
+	adapter.removeEveHooks(hooks)
 	encoded, err := json.MarshalIndent(root, "", "  ")
 	if err != nil {
 		return err
@@ -189,7 +134,7 @@ func RemoveConfig(path, source string, executables ...string) error {
 	return os.WriteFile(path, append(encoded, '\n'), 0600)
 }
 
-func MergeConfig(path, executable, source string) error {
+func (adapter *Adapter) mergeConfig(path, executable string) error {
 	root, err := readConfig(path)
 	if err != nil {
 		return err
@@ -199,14 +144,16 @@ func MergeConfig(path, executable, source string) error {
 		hooks = map[string]any{}
 		root["hooks"] = hooks
 	}
-	removeLegacyPythonRecallHooks(hooks)
-	removeEveHooks(hooks, source)
-	removeExecutableHooks(hooks, executable)
-	for _, event := range events {
-		command := strconv.Quote(executable) + event.commandSuffix(source)
-		entries, _ := hooks[event.name].([]any)
-		hooks[event.name] = append(entries, map[string]any{"hooks": []any{
-			map[string]any{"type": "command", "command": command, "timeout": event.hostTimeoutSeconds},
+	adapter.removeEveHooks(hooks)
+	adapter.removeExecutableHooks(hooks, executable)
+	for _, binding := range adapter.bindings {
+		if binding.Operation == agent.Recall {
+			removeLegacyPythonRecallHooks(hooks, binding.Event)
+		}
+		command := strconv.Quote(executable) + binding.commandSuffix(adapter.source)
+		entries, _ := hooks[binding.Event].([]any)
+		hooks[binding.Event] = append(entries, map[string]any{"hooks": []any{
+			map[string]any{"type": "command", "command": command, "timeout": binding.HostTimeoutSeconds},
 		}})
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -239,27 +186,27 @@ func readConfig(path string) (map[string]any, error) {
 	return root, nil
 }
 
-func removeLegacyPythonRecallHooks(hooks map[string]any) {
-	if _, exists := hooks[promptSubmit.name].([]any); exists {
-		removeMatchingHooks(hooks, promptSubmit.name, func(command string) bool {
+func removeLegacyPythonRecallHooks(hooks map[string]any, event string) {
+	if _, exists := hooks[event].([]any); exists {
+		removeMatchingHooks(hooks, event, func(command string) bool {
 			return strings.Contains(command, "recall.py")
 		})
 	}
 }
 
-func removeExecutableHooks(hooks map[string]any, executable string) {
+func (adapter *Adapter) removeExecutableHooks(hooks map[string]any, executable string) {
 	prefix := strconv.Quote(executable) + " hook "
-	for _, event := range events {
-		removeMatchingHooks(hooks, event.name, func(command string) bool {
+	for _, event := range adapter.bindings {
+		removeMatchingHooks(hooks, event.Event, func(command string) bool {
 			return strings.HasPrefix(command, prefix)
 		})
 	}
 }
 
-func removeEveHooks(hooks map[string]any, source string) {
-	for _, event := range events {
-		removeMatchingHooks(hooks, event.name, func(command string) bool {
-			return isEveHookCommand(command, source)
+func (adapter *Adapter) removeEveHooks(hooks map[string]any) {
+	for _, event := range adapter.bindings {
+		removeMatchingHooks(hooks, event.Event, func(command string) bool {
+			return adapter.isEveHookCommand(command)
 		})
 	}
 }
@@ -290,9 +237,9 @@ func removeMatchingHooks(hooks map[string]any, event string, matches func(string
 	hooks[event] = keptEntries
 }
 
-func isEveHookCommand(command, source string) bool {
-	for _, event := range events {
-		suffix := event.commandSuffix(source)
+func (adapter *Adapter) isEveHookCommand(command string) bool {
+	for _, event := range adapter.bindings {
+		suffix := event.commandSuffix(adapter.source)
 		if !strings.HasSuffix(command, suffix) {
 			continue
 		}

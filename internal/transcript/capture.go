@@ -19,7 +19,7 @@ type CaptureRequest struct {
 	Path, Origin, SessionID, Project string
 }
 
-type Reader func(context.Context, string, string, string, string) (conversation.Conversation, error)
+type Reader func(context.Context, CaptureRequest) (conversation.Conversation, error)
 
 type Capture struct {
 	read  Reader
@@ -61,7 +61,7 @@ func (capture *Capture) Submit(ctx context.Context, request CaptureRequest, acce
 	default:
 		return ErrCaptureCapacity
 	}
-	snapshot, err := capture.read(ctx, request.Path, request.Origin, request.SessionID, request.Project)
+	snapshot, err := capture.read(ctx, request)
 	if err != nil {
 		return ReadError{Err: err}
 	}

@@ -1,6 +1,13 @@
 package transcript
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+func DecodeCodex(line []byte) (MessageRecord, error) {
+	return decodeMessageLine(line, "codex", codexMessage, stripCodexContext)
+}
 
 func codexMessage(record record) (string, any, error) {
 	switch record.kind {
@@ -25,4 +32,18 @@ func codexMessage(record record) (string, any, error) {
 		}
 	}
 	return "", nil, nil
+}
+
+func stripCodexContext(text string) string {
+	return stripLeadingContext(text, unwrapCodexContext)
+}
+
+func unwrapCodexContext(text string) (string, bool) {
+	if strings.HasPrefix(text, "# AGENTS.md instructions for ") {
+		if _, body, found := strings.Cut(text, "\n"); found {
+			return unwrapContextBlock(strings.TrimLeft(body, " \t\r\n"), "INSTRUCTIONS")
+		}
+	}
+	return unwrapContextBlock(text, "environment_context", "user_instructions", "developer_instructions", "instructions",
+		"collaboration_mode", "personality", "permissions_instructions", "app-context", "system-reminder")
 }

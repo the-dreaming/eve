@@ -20,6 +20,7 @@ import (
 	"eve/internal/conversation"
 	"eve/internal/extraction"
 	"eve/internal/httpapi"
+	"eve/internal/integrations"
 	"eve/internal/knowledge"
 	"eve/internal/memory"
 	"eve/internal/reconciliation"
@@ -115,7 +116,7 @@ func (application *testApplication) Routes(token string) http.Handler {
 	return httpapi.New(token, httpapi.Dependencies{
 		Memory:        application.memoryService,
 		Conversations: application.Service,
-		Capture:       transcriptadapter.NewCapture(transcriptadapter.ReadTranscriptContext),
+		Capture:       transcriptadapter.NewCapture(integrations.ReadTranscript),
 		Ingest:        application.Service,
 		Repository:    application.repository,
 	})
@@ -450,7 +451,7 @@ func digestPayload(service interface {
 	if origin == "" {
 		origin = "codex"
 	}
-	captured, err := transcriptadapter.ReadTranscript(payload.Transcript, origin, payload.SessionID, memory.ProjectName(payload.CWD))
+	captured, err := integrations.ReadTranscript(ctx, transcriptadapter.CaptureRequest{Path: payload.Transcript, Origin: origin, SessionID: payload.SessionID, Project: memory.ProjectName(payload.CWD)})
 	if err != nil {
 		return err
 	}
@@ -709,7 +710,7 @@ func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	service.reconciler = reconciler
 	transcript := filepath.Join(t.TempDir(), "session.jsonl")
 	digestFactAt(t, service, transcript, "session", "eve", "2026-01-02T12:00:00Z", first)
-	firstData, err := os.ReadFile(transcript)
+	firstConversation, err := integrations.ReadTranscript(ctx, transcriptadapter.CaptureRequest{Path: transcript, Origin: "codex", SessionID: "session", Project: "eve"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -725,11 +726,7 @@ func TestDigestReconciliationFailurePreservesSessionState(t *testing.T) {
 	if len(documents) != 1 || !strings.Contains(documents[0].Content, "persistent Go service") {
 		t.Fatalf("failed reconciliation replaced prior knowledge: %#v", documents)
 	}
-	firstConversation, err := transcriptadapter.ParseTranscript(firstData, "codex", "session", "eve", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if done, err := repo.HasConversationCapture(ctx, firstConversation.Origin, firstConversation.ID, sourceHash(firstData)); err != nil || !done {
+	if done, err := repo.HasConversationCapture(ctx, firstConversation.Origin, firstConversation.ID, firstConversation.ContentHash); err != nil || !done {
 		t.Fatalf("previous transcript hash was not preserved: done=%v err=%v", done, err)
 	}
 }
@@ -771,18 +768,6 @@ func TestDigestKeepsAmbiguousAndCrossProjectKnowledgeActive(t *testing.T) {
 	}
 	if active != 3 {
 		t.Fatalf("ambiguous knowledge was superseded: %#v", documents)
-	}
-}
-
-func TestTranscriptChronologyUsesMessageTimestamp(t *testing.T) {
-	data := []byte("{\"type\":\"event_msg\",\"timestamp\":\"2026-01-02T12:00:00Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"hello\",\"timestamp\":\"2026-01-03T12:00:00Z\"}}\n")
-	captured, err := transcriptadapter.ParseTranscript(data, "codex", "s", "p", time.Unix(1, 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := captured.SourceTime
-	if want := "2026-01-03T12:00:00Z"; got.Format(time.RFC3339) != want {
-		t.Fatalf("timestamp=%s want=%s", got, want)
 	}
 }
 
@@ -858,7 +843,7 @@ func TestDigestShortTranscriptClearsOldSessionWithoutLoadingModel(t *testing.T) 
 	if len(docs) != 1 || docs[0].Status != knowledge.StatusSuperseded {
 		t.Fatalf("old session knowledge was not retired: %#v", docs)
 	}
-	shortConversation, err := transcriptadapter.ParseTranscript(data, "codex", "short-session", "eve", time.Time{})
+	shortConversation, err := integrations.ReadTranscript(ctx, transcriptadapter.CaptureRequest{Path: transcript, Origin: "codex", SessionID: "short-session", Project: "eve"})
 	if err != nil {
 		t.Fatal(err)
 	}

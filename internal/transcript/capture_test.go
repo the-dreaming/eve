@@ -11,12 +11,12 @@ import (
 
 func TestCaptureSubmitsSnapshotsInSessionOrder(t *testing.T) {
 	started, unblock := make(chan struct{}), make(chan struct{})
-	capture := NewCapture(func(_ context.Context, path, _, _, _ string) (conversation.Conversation, error) {
-		if path == "old" {
+	capture := NewCapture(func(_ context.Context, request CaptureRequest) (conversation.Conversation, error) {
+		if request.Path == "old" {
 			close(started)
 			<-unblock
 		}
-		return conversation.Conversation{ContentHash: path}, nil
+		return conversation.Conversation{ContentHash: request.Path}, nil
 	})
 	accepted := make(chan string, 3)
 	done := make(chan error, 3)

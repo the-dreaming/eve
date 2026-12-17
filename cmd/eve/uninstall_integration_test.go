@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"eve/internal/hook"
+	"eve/internal/integrations"
 )
 
 func TestUninstallIntegration(t *testing.T) {
@@ -55,7 +55,8 @@ func TestUninstallIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			config := filepath.Join(home, ".claude", "settings.json")
-			if err := hook.MergeConfig(config, executable, "claude"); err != nil {
+			claude, _ := integrations.Lookup("claude")
+			if _, err := claude.Installer.Install(home, executable); err != nil {
 				t.Fatal(err)
 			}
 			args := []string{"uninstall"}

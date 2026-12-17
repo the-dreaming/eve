@@ -3,45 +3,45 @@ package hook
 import (
 	"strings"
 	"time"
+
+	"eve/internal/agent"
 )
 
-type hookEvent struct {
-	name, action, endpoint string
-	hostTimeoutSeconds     int
-	requestTimeout         time.Duration
-	writesContext          bool
+type Binding struct {
+	Event              string
+	Operation          agent.Operation
+	HostTimeoutSeconds int
+	RequestTimeout     time.Duration
 }
 
-var (
-	preCompact = hookEvent{
-		name: "PreCompact", action: "reset", endpoint: "/context/reset",
-		hostTimeoutSeconds: 2, requestTimeout: 1500 * time.Millisecond, writesContext: false,
-	}
-	sessionStart = hookEvent{
-		name: "SessionStart", action: "bootstrap", endpoint: "/bootstrap",
-		hostTimeoutSeconds: 4, requestTimeout: 3 * time.Second, writesContext: true,
-	}
-	sessionEnd = hookEvent{
-		name: "SessionEnd", action: "digest", endpoint: "/digest",
-		hostTimeoutSeconds: 12, requestTimeout: 10 * time.Second, writesContext: false,
-	}
-	promptSubmit = hookEvent{
-		name: "UserPromptSubmit", action: "recall", endpoint: "/recall",
-		hostTimeoutSeconds: 4, requestTimeout: 3 * time.Second, writesContext: true,
-	}
+type operationRoute struct {
+	endpoint      string
+	writesContext bool
+}
 
-	events = [...]hookEvent{preCompact, sessionStart, sessionEnd, promptSubmit}
-)
+var routes = map[agent.Operation]operationRoute{
+	agent.Bootstrap: {endpoint: "/bootstrap", writesContext: true},
+	agent.Recall:    {endpoint: "/recall", writesContext: true},
+	agent.Reset:     {endpoint: "/context/reset"},
+	agent.Digest:    {endpoint: "/digest"},
+}
 
-func selectEvent(action, claudeEvent, codexEvent string) hookEvent {
-	for _, event := range events {
-		if event.action == action || strings.EqualFold(claudeEvent, event.name) || strings.EqualFold(codexEvent, event.name) {
-			return event
+func (adapter *Adapter) selectBinding(action, event string) (Binding, bool) {
+	for _, binding := range adapter.bindings {
+		if string(binding.Operation) == action || strings.EqualFold(event, binding.Event) {
+			return binding, true
 		}
 	}
-	return promptSubmit
+	if action == "" && event == "" {
+		for _, binding := range adapter.bindings {
+			if binding.Operation == adapter.defaultOperation {
+				return binding, true
+			}
+		}
+	}
+	return Binding{}, false
 }
 
-func (event hookEvent) commandSuffix(source string) string {
-	return " hook " + event.action + " " + source
+func (binding Binding) commandSuffix(source string) string {
+	return " hook " + string(binding.Operation) + " " + source
 }

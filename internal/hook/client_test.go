@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"eve/internal/agent"
 )
 
 type recordingHTTPClient struct {
@@ -37,7 +39,7 @@ func (client *recordingHTTPClient) Do(request *http.Request) (*http.Response, er
 func TestWritePromptHookOutputUsesCodexJSONEnvelope(t *testing.T) {
 	context := "[1] Retrieved knowledge\nDetails"
 	var output bytes.Buffer
-	if err := WritePromptOutput(&output, context); err != nil {
+	if err := writeContextOutput(&output, "UserPromptSubmit", context); err != nil {
 		t.Fatal(err)
 	}
 
@@ -65,7 +67,7 @@ func TestRunAddsExplicitProviderSource(t *testing.T) {
 	}
 	client := &recordingHTTPClient{}
 	input := strings.NewReader(`{"session_id":"s1","transcript_path":"/tmp/session.jsonl"}`)
-	run("digest", "claude", dataDirectory, "127.0.0.1:37841", input, &bytes.Buffer{}, client)
+	testAdapter("claude", "", "hook_event_name").run("digest", dataDirectory, "127.0.0.1:37841", input, &bytes.Buffer{}, client)
 	if client.authorization != "Bearer secret" {
 		t.Fatalf("authorization = %q", client.authorization)
 	}
@@ -81,7 +83,7 @@ func TestRunWritesSessionStartContext(t *testing.T) {
 	}
 	client := &recordingHTTPClient{response: `{"context":"project context"}`}
 	var output bytes.Buffer
-	run("bootstrap", "codex", dataDirectory, "127.0.0.1:37841", strings.NewReader(`{"session_id":"s1","cwd":"/workspace/eve"}`), &output, client)
+	testAdapter("codex", "", "event").run("bootstrap", dataDirectory, "127.0.0.1:37841", strings.NewReader(`{"session_id":"s1","cwd":"/workspace/eve"}`), &output, client)
 	if client.path != "/bootstrap" {
 		t.Fatalf("request path = %q", client.path)
 	}
@@ -106,7 +108,7 @@ func TestRunResetsContextBeforeCompaction(t *testing.T) {
 	}
 	client := &recordingHTTPClient{response: `{"reset":true}`}
 	var output bytes.Buffer
-	run("reset", "codex", dataDirectory, "127.0.0.1:37841", strings.NewReader(`{"session_id":"s1"}`), &output, client)
+	testAdapter("codex", "", "event").run("reset", dataDirectory, "127.0.0.1:37841", strings.NewReader(`{"session_id":"s1"}`), &output, client)
 	if client.path != "/context/reset" {
 		t.Fatalf("request path = %q", client.path)
 	}
@@ -117,7 +119,7 @@ func TestRunResetsContextBeforeCompaction(t *testing.T) {
 
 func TestWritePromptHookOutputIsSilentWithoutContext(t *testing.T) {
 	var output bytes.Buffer
-	if err := WritePromptOutput(&output, "  \n"); err != nil {
+	if err := writeContextOutput(&output, "UserPromptSubmit", "  \n"); err != nil {
 		t.Fatal(err)
 	}
 	if output.Len() != 0 {
@@ -138,7 +140,7 @@ func TestDigestReportsTransportFailures(t *testing.T) {
 				t.Fatal(err)
 			}
 			os.Stderr = w
-			run("digest", "claude", t.TempDir(), "localhost:1", strings.NewReader(`{"session_id":"s"}`), &bytes.Buffer{}, failingHTTPClient{failure})
+			testAdapter("claude", "", "hook_event_name").run("digest", t.TempDir(), "localhost:1", strings.NewReader(`{"session_id":"s"}`), &bytes.Buffer{}, failingHTTPClient{failure})
 			w.Close()
 			os.Stderr = previous
 			data, err := io.ReadAll(r)
@@ -155,14 +157,14 @@ func TestDigestReportsTransportFailures(t *testing.T) {
 
 func TestRunUsesHostEventWhenActionIsAbsent(t *testing.T) {
 	for _, test := range []struct {
-		name, input, endpoint string
+		name, eventField, input, endpoint string
 	}{
-		{name: "Codex", input: `{"event":"SessionStart","session_id":"s1"}`, endpoint: "/bootstrap"},
-		{name: "Claude", input: `{"hook_event_name":"PreCompact","session_id":"s1"}`, endpoint: "/context/reset"},
+		{name: "Codex", eventField: "event", input: `{"event":"SessionStart","session_id":"s1"}`, endpoint: "/bootstrap"},
+		{name: "Claude", eventField: "hook_event_name", input: `{"hook_event_name":"PreCompact","session_id":"s1"}`, endpoint: "/context/reset"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			client := &recordingHTTPClient{}
-			run("", strings.ToLower(test.name), t.TempDir(), "127.0.0.1:37841", strings.NewReader(test.input), io.Discard, client)
+			testAdapter(strings.ToLower(test.name), "", test.eventField).run("", t.TempDir(), "127.0.0.1:37841", strings.NewReader(test.input), io.Discard, client)
 			if client.path != test.endpoint || client.payload["session_id"] != "s1" {
 				t.Fatalf("path = %q, payload = %#v", client.path, client.payload)
 			}
@@ -173,5 +175,24 @@ func TestRunUsesHostEventWhenActionIsAbsent(t *testing.T) {
 				t.Fatalf("Claude event passed to daemon: %#v", client.payload)
 			}
 		})
+	}
+}
+
+func TestAdapterMapsItsOwnHostEventAndResponse(t *testing.T) {
+	adapter := NewAdapter(Profile{
+		Source: "test-client", EventField: "custom-event",
+		Bindings: []Binding{{Event: "BeforeInput", Operation: agent.Recall}},
+	})
+	client := &recordingHTTPClient{response: `{"context":"memory"}`}
+	var output bytes.Buffer
+	adapter.run("", t.TempDir(), "127.0.0.1:37841", strings.NewReader(`{"custom-event":"BeforeInput","prompt":"hello"}`), &output, client)
+	if client.path != "/recall" || client.payload["source"] != "test-client" ||
+		!strings.Contains(output.String(), `"hookEventName":"BeforeInput"`) || !strings.Contains(output.String(), `"additionalContext":"memory"`) {
+		t.Fatalf("request = %#v, output = %s", client, output.String())
+	}
+	client.path = ""
+	adapter.run("digest", t.TempDir(), "127.0.0.1:37841", strings.NewReader(`{}`), io.Discard, client)
+	if client.path != "" {
+		t.Fatalf("undeclared operation called %s", client.path)
 	}
 }

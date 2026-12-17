@@ -22,8 +22,8 @@ import (
 	"eve/internal/buildinfo"
 	appconfig "eve/internal/config"
 	"eve/internal/extraction"
-	"eve/internal/hook"
 	"eve/internal/httpapi"
+	"eve/internal/integrations"
 	"eve/internal/knowledge"
 	"eve/internal/memory"
 	"eve/internal/model"
@@ -53,7 +53,9 @@ func main() {
 			source = os.Args[3]
 		}
 		dataDirectory, _ := platform.AppDataDir()
-		hook.Run(action, source, dataDirectory, settings.ListenAddress, os.Stdin, os.Stdout)
+		if err := integrations.RunHook(action, source, dataDirectory, settings.ListenAddress, os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "eve:", err)
+		}
 		return
 	}
 	command := "status"
@@ -540,7 +542,7 @@ func serve() (resultErr error) {
 	handler := httpapi.New(token, httpapi.Dependencies{
 		Memory:        memory.New(repository, embedder, retrieval.NewHybrid(repository)),
 		Conversations: applicationService,
-		Capture:       transcript.NewCapture(transcript.ReadTranscriptContext),
+		Capture:       transcript.NewCapture(integrations.ReadTranscript),
 		Ingest:        applicationService,
 		Repository:    repository,
 		Health: httpapi.HealthInfo{
@@ -660,7 +662,7 @@ func setupHooks() error {
 	if err != nil {
 		return err
 	}
-	return hook.Configure(executable, configuration.Integrations)
+	return integrations.Configure(executable, configuration.Integrations, os.Stdout)
 }
 
 func requireSetup() error {

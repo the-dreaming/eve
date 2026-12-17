@@ -1,25 +1,31 @@
 package agent
 
-import "slices"
+type Operation string
+
+const (
+	Bootstrap Operation = "bootstrap"
+	Recall    Operation = "recall"
+	Reset     Operation = "reset"
+	Digest    Operation = "digest"
+)
 
 type Definition struct {
-	Name           string
-	Label          string
-	HookConfigPath string
+	Name, Label string
+	Executable  string
+	Installer   Installer
 }
 
-var definitions = []Definition{
-	{Name: "codex", Label: "Codex", HookConfigPath: ".codex/hooks.json"},
-	{Name: "claude", Label: "Claude Code", HookConfigPath: ".claude/settings.json"},
+type Installer interface {
+	Install(home, eveExecutable string) (path string, err error)
+	Remove(home, eveExecutable string) (path string, err error)
+	Inspect(home string) (Installation, error)
 }
 
-func Definitions() []Definition { return slices.Clone(definitions) }
-
-func Lookup(name string) (Definition, bool) {
-	for _, definition := range definitions {
-		if definition.Name == name {
-			return definition, true
-		}
-	}
-	return Definition{}, false
+type Installation struct {
+	Ready              bool
+	Problem            string
+	Path               string
+	BridgeExecutable   string
+	BridgeExecutableOK bool
+	Operations         map[Operation]bool
 }

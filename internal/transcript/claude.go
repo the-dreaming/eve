@@ -1,5 +1,9 @@
 package transcript
 
+func DecodeClaude(line []byte) (MessageRecord, error) {
+	return decodeMessageLine(line, "claude", claudeMessage, stripClaudeContext)
+}
+
 func claudeMessage(record record) (string, any, error) {
 	switch record.kind {
 	case "user", "assistant":
@@ -10,5 +14,7 @@ func claudeMessage(record record) (string, any, error) {
 }
 
 func stripClaudeContext(text string) string {
-	return stripInjectedBlocks(text, false, []string{"system-reminder"})
+	return stripLeadingContext(text, func(prefix string) (string, bool) {
+		return unwrapContextBlock(prefix, "system-reminder")
+	})
 }

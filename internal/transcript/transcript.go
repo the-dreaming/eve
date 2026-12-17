@@ -6,10 +6,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"eve/internal/conversation"
@@ -18,15 +16,18 @@ import (
 const maxTranscriptLineBytes = 8 << 20
 const maxTranscriptBytes = 128 << 20
 
-func ReadTranscript(path, origin, sessionID, project string) (conversation.Conversation, error) {
-	return ReadTranscriptContext(context.Background(), path, origin, sessionID, project)
+type LineDecoder func([]byte) (MessageRecord, error)
+
+type MessageRecord struct {
+	Message    conversation.Message
+	SourceTime time.Time
 }
 
-func ReadTranscriptContext(ctx context.Context, path, origin, sessionID, project string) (conversation.Conversation, error) {
+func ReadJSONLines(ctx context.Context, request CaptureRequest, decode LineDecoder) (conversation.Conversation, error) {
 	if err := ctx.Err(); err != nil {
 		return conversation.Conversation{}, err
 	}
-	file, err := openCaptureFile(path)
+	file, err := openCaptureFile(request.Path)
 	if err != nil {
 		return conversation.Conversation{}, err
 	}
@@ -41,7 +42,7 @@ func ReadTranscriptContext(ctx context.Context, path, origin, sessionID, project
 	if info.Size() > maxTranscriptBytes {
 		return conversation.Conversation{}, fmt.Errorf("transcript exceeds size limit")
 	}
-	return parseTranscript(&captureReader{ctx: ctx, reader: file}, origin, sessionID, project, info.ModTime())
+	return parseTranscript(&captureReader{ctx: ctx, reader: file}, request, info.ModTime(), decode)
 }
 
 type captureReader struct {
@@ -68,17 +69,9 @@ func (r *captureReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func ParseTranscript(data []byte, origin, sessionID, project string, fallback time.Time) (conversation.Conversation, error) {
-	return parseTranscript(bytes.NewReader(data), origin, sessionID, project, fallback)
-}
-
-func parseTranscript(reader io.Reader, origin, sessionID, project string, fallback time.Time) (conversation.Conversation, error) {
-	format, err := lookupFormat(origin)
-	if err != nil {
-		return conversation.Conversation{}, err
-	}
+func parseTranscript(reader io.Reader, request CaptureRequest, fallback time.Time, decode LineDecoder) (conversation.Conversation, error) {
 	hash := sha256.New()
-	c := conversation.Conversation{SessionID: sessionID, Origin: origin, Project: project}
+	c := conversation.Conversation{SessionID: request.SessionID, Origin: request.Origin, Project: request.Project}
 	scanner := bufio.NewScanner(io.TeeReader(reader, hash))
 	scanner.Buffer(make([]byte, 64*1024), maxTranscriptLineBytes)
 	snapshotBytes := 0
@@ -88,51 +81,38 @@ func parseTranscript(reader io.Reader, origin, sessionID, project string, fallba
 		if len(line) == 0 {
 			continue
 		}
-		var row map[string]any
-		if err := json.Unmarshal(line, &row); err != nil {
-			return conversation.Conversation{}, fmt.Errorf("invalid transcript JSON: %w", err)
-		}
-		record := decodeRecord(row)
-		role, content, err := format.message(record)
+		record, err := decode(line)
 		if err != nil {
 			return conversation.Conversation{}, err
 		}
-		if role != "user" && role != "assistant" {
+		message := record.Message
+		if message.Role != "user" && message.Role != "assistant" {
 			continue
-		}
-		text, err := textContent(content)
-		if err != nil {
-			return conversation.Conversation{}, fmt.Errorf("invalid %s message content: %w", origin, err)
 		}
 		recognized = true
-		if role == "user" {
-			text = format.cleanUserText(text)
-		}
-		text = strings.TrimSpace(text)
-		if text == "" {
+		if message.Text == "" {
 			continue
 		}
-		at, newest := record.timestamps()
-		if newest.After(c.SourceTime) {
-			c.SourceTime = newest
+		if record.SourceTime.After(c.SourceTime) {
+			c.SourceTime = record.SourceTime
 		}
-		snapshotBytes += len(text) + len(role) + 64
+		snapshotBytes += len(message.Text) + len(message.Role) + 64
 		if snapshotBytes > conversation.MaxSnapshotBytes {
 			return conversation.Conversation{}, fmt.Errorf("normalized snapshot exceeds %d bytes", conversation.MaxSnapshotBytes)
 		}
-		c.Messages = append(c.Messages, conversation.Message{Role: role, Text: text, Timestamp: at})
+		c.Messages = append(c.Messages, message)
 	}
 	if err := scanner.Err(); err != nil {
 		return conversation.Conversation{}, err
 	}
 	if !recognized {
-		return conversation.Conversation{}, fmt.Errorf("unrecognized %s transcript format", origin)
+		return conversation.Conversation{}, fmt.Errorf("unrecognized %s transcript format", request.Origin)
 	}
 	c.ContentHash = hex.EncodeToString(hash.Sum(nil))
 	if c.SessionID == "" {
 		c.SessionID = c.ContentHash
 	}
-	identity := sha256.Sum256([]byte(origin + "\x00" + c.SessionID))
+	identity := sha256.Sum256([]byte(request.Origin + "\x00" + c.SessionID))
 	c.ID = hex.EncodeToString(identity[:])
 	if c.SourceTime.IsZero() {
 		c.SourceTime = fallback

@@ -167,7 +167,9 @@ internal/digest           extraction validation
 internal/retrieval        similarity, lexical matching and ranking
 internal/memory           session bootstrap, recall, and context tracking
 internal/service          conversation digestion and knowledge ingestion
-internal/hook             Codex and Claude hook integration
+internal/agent            installation and operation contracts
+internal/integrations     registered client adapters
+internal/hook             JSON command hook adapter for Codex and Claude
 internal/platform         operating-system integration
 internal/settings         process-level constants
 ```

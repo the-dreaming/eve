@@ -14,7 +14,7 @@ import (
 
 	"eve/internal/agent"
 	appconfig "eve/internal/config"
-	"eve/internal/hook"
+	"eve/internal/integrations"
 	"eve/internal/knowledge"
 	"eve/internal/platform"
 )
@@ -32,6 +32,7 @@ type Integration struct {
 	PromptRecall     bool   `json:"prompt_recall"`
 	SessionDigest    bool   `json:"session_digest"`
 	Error            string `json:"error,omitempty"`
+	Ready            bool   `json:"ready"`
 }
 
 type Model struct {
@@ -93,40 +94,55 @@ func Inspect(ctx context.Context, version, listenAddress string) Report {
 	report.Configured = true
 	report.Model = inspectModel(report.DataDirectory, configuration.Embedding.Name(), configuration.Embedding.URI, configuration.Embedding.Pooling)
 	report.GenerationModel = inspectModel(report.DataDirectory, configuration.Generation.Name(), configuration.Generation.URI, "")
-	for _, definition := range agent.Definitions() {
-		name := definition.Name
-		integration := Integration{Name: name, Selected: configuration.Enabled(name)}
-		if integration.Selected {
-			if executable, executableErr := platform.FindExecutable(name); executableErr == nil {
-				integration.Executable, integration.ExecutableOK = executable, true
-			} else {
-				integration.Error = executableErr.Error()
-			}
-			if hooks, hookErr := hook.InspectConfiguration(name); hookErr == nil {
-				integration.HookPath = hooks.Path
-				integration.HookExecutable = hooks.Executable
-				integration.HookExecutableOK = hooks.ExecutableOK
-				integration.SessionBootstrap = hooks.SessionBootstrap
-				integration.ContextReset = hooks.ContextReset
-				integration.PromptRecall = hooks.PromptRecall
-				integration.SessionDigest = hooks.SessionDigest
-				if integration.Error == "" {
-					switch {
-					case !hooks.SessionBootstrap || !hooks.ContextReset || !hooks.PromptRecall || !hooks.SessionDigest:
-						integration.Error = "Eve hooks are missing; run `eve setup`"
-					case !hooks.ExecutableOK:
-						integration.Error = "The hook executable is unavailable; run `eve setup` and restart active client sessions"
-					}
-				}
-			} else if integration.Error == "" {
-				integration.Error = hookErr.Error()
-			}
-		}
-		report.Integrations = append(report.Integrations, integration)
+	for _, definition := range integrations.Definitions() {
+		report.Integrations = append(report.Integrations, inspectIntegration(definition, configuration.Enabled(definition.Name)))
 	}
 	inspectHealth(ctx, &report, listenAddress)
 	report.Ready = ready(report)
 	return report
+}
+
+func inspectIntegration(definition agent.Definition, selected bool) Integration {
+	integration := Integration{Name: definition.Name, Selected: selected}
+	if !selected {
+		return integration
+	}
+	executableReady := definition.Executable == ""
+	if !executableReady {
+		executable, err := platform.FindExecutable(definition.Executable)
+		if err == nil {
+			integration.Executable, integration.ExecutableOK = executable, true
+			executableReady = true
+		} else {
+			integration.Error = err.Error()
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		if integration.Error == "" {
+			integration.Error = err.Error()
+		}
+		return integration
+	}
+	installation, err := definition.Installer.Inspect(home)
+	if err != nil {
+		if integration.Error == "" {
+			integration.Error = err.Error()
+		}
+		return integration
+	}
+	integration.HookPath = installation.Path
+	integration.HookExecutable = installation.BridgeExecutable
+	integration.HookExecutableOK = installation.BridgeExecutableOK
+	integration.SessionBootstrap = installation.Operations[agent.Bootstrap]
+	integration.ContextReset = installation.Operations[agent.Reset]
+	integration.PromptRecall = installation.Operations[agent.Recall]
+	integration.SessionDigest = installation.Operations[agent.Digest]
+	integration.Ready = executableReady && installation.Ready
+	if integration.Error == "" {
+		integration.Error = installation.Problem
+	}
+	return integration
 }
 
 func ready(report Report) bool {
@@ -134,7 +150,7 @@ func ready(report Report) bool {
 		return false
 	}
 	for _, integration := range report.Integrations {
-		if integration.Selected && (!integration.ExecutableOK || !integration.HookExecutableOK || !integration.SessionBootstrap || !integration.ContextReset || !integration.PromptRecall || !integration.SessionDigest) {
+		if integration.Selected && !integration.Ready {
 			return false
 		}
 	}
@@ -272,15 +288,15 @@ func Write(writer io.Writer, report Report, asJSON, verbose bool) error {
 	fmt.Fprintln(writer, "\nIntegrations")
 	for _, integration := range report.Integrations {
 		label := integration.Name
-		if definition, ok := agent.Lookup(integration.Name); ok {
+		if definition, ok := integrations.Lookup(integration.Name); ok {
 			label = definition.Label
 		}
 		if !integration.Selected {
 			fmt.Fprintf(writer, "  ○ %-11s not selected\n", label)
 			continue
 		}
-		if integration.ExecutableOK && integration.HookExecutableOK && integration.SessionBootstrap && integration.ContextReset && integration.PromptRecall && integration.SessionDigest {
-			fmt.Fprintf(writer, "  ✓ %-11s executable found, hooks configured\n", label)
+		if integration.Ready {
+			fmt.Fprintf(writer, "  ✓ %-11s integration ready\n", label)
 		} else {
 			fmt.Fprintf(writer, "  ✗ %-11s configuration incomplete\n", label)
 			if integration.Error != "" {
@@ -289,8 +305,8 @@ func Write(writer io.Writer, report Report, asJSON, verbose bool) error {
 		}
 		if verbose && integration.Selected {
 			fmt.Fprintln(writer, "    Executable "+valueOrDash(integration.Executable))
-			fmt.Fprintln(writer, "    Hook file  "+valueOrDash(integration.HookPath))
-			fmt.Fprintln(writer, "    Hook binary "+valueOrDash(integration.HookExecutable))
+			fmt.Fprintln(writer, "    Configuration "+valueOrDash(integration.HookPath))
+			fmt.Fprintln(writer, "    Bridge executable "+valueOrDash(integration.HookExecutable))
 		}
 	}
 

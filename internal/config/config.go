@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"eve/internal/agent"
+	"eve/internal/integrations"
 )
 
 const (
@@ -62,7 +62,7 @@ func (config GenerationConfig) Name() string {
 }
 
 func Default() Config {
-	definitions := agent.Definitions()
+	definitions := integrations.Definitions()
 	integrations := make([]string, 0, len(definitions))
 	for _, definition := range definitions {
 		integrations = append(integrations, definition.Name)
@@ -212,7 +212,7 @@ func (value Config) Validate() error {
 		return errors.New("select at least one integration")
 	}
 	for _, integration := range value.Integrations {
-		if _, ok := agent.Lookup(integration); !ok {
+		if _, ok := integrations.Lookup(integration); !ok {
 			return errors.New("unknown integration: " + integration)
 		}
 	}

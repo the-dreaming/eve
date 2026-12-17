@@ -1,25 +1,36 @@
 package transcript
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+
+	"eve/internal/conversation"
 )
 
-type format struct {
-	message       func(record) (role string, content any, err error)
-	cleanUserText func(string) string
-}
-
-func lookupFormat(origin string) (format, error) {
-	switch origin {
-	case "codex":
-		return format{message: codexMessage, cleanUserText: stripCodexContext}, nil
-	case "claude":
-		return format{message: claudeMessage, cleanUserText: stripClaudeContext}, nil
-	default:
-		return format{}, fmt.Errorf("unsupported transcript origin %q", origin)
+func decodeMessageLine(line []byte, origin string, parse func(record) (string, any, error), cleanUserText func(string) string) (MessageRecord, error) {
+	var row map[string]any
+	if err := json.Unmarshal(line, &row); err != nil {
+		return MessageRecord{}, fmt.Errorf("invalid transcript JSON: %w", err)
 	}
+	record := decodeRecord(row)
+	role, content, err := parse(record)
+	if err != nil || (role != "user" && role != "assistant") {
+		return MessageRecord{}, err
+	}
+	text, err := textContent(content)
+	if err != nil {
+		return MessageRecord{}, fmt.Errorf("invalid %s message content: %w", origin, err)
+	}
+	if role == "user" {
+		text = cleanUserText(text)
+	}
+	at, newest := record.timestamps()
+	return MessageRecord{
+		Message:    conversation.Message{Role: role, Text: strings.TrimSpace(text), Timestamp: at},
+		SourceTime: newest,
+	}, nil
 }
 
 type record struct {
