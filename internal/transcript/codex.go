@@ -2,11 +2,33 @@ package transcript
 
 import (
 	"fmt"
+	"log"
 	"strings"
 )
 
 func DecodeCodex(line []byte) (MessageRecord, error) {
-	return decodeMessageLine(line, "codex", codexMessage, stripCodexContext)
+	record, err := decodeRecordLine(line)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	if record.kind == "event_msg" {
+		kind, _ := record.payload["type"].(string)
+		switch kind {
+		case "user_message", "agent_message":
+			return MessageRecord{notice: &captureNotice{
+				key: kind,
+				report: func() {
+					log.Printf("codex transcript: ignored legacy event_msg.%s (unsupported conversational format)", kind)
+				},
+				unrecognized: fmt.Errorf("unsupported codex transcript format: legacy event_msg messages without valid response_item messages"),
+			}}, nil
+		}
+	}
+	message, err := normalizeMessageRecord(record, "codex", codexMessage, stripCodexContext)
+	if message.Message.Text == "" {
+		return MessageRecord{}, err
+	}
+	return message, err
 }
 
 func codexMessage(record record) (string, any, error) {
@@ -18,7 +40,11 @@ func codexMessage(record record) (string, any, error) {
 		role, _ := record.payload["role"].(string)
 		switch role {
 		case "user", "assistant":
-			return role, record.payload["content"], nil
+			content := record.payload["content"]
+			if _, ok := content.(string); ok {
+				return "", nil, nil
+			}
+			return role, content, nil
 		case "system", "developer", "tool":
 		default:
 			return "", nil, fmt.Errorf("invalid codex message role %q", role)

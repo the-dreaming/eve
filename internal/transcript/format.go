@@ -10,33 +10,29 @@ import (
 )
 
 func decodeMessageLine(line []byte, origin string, parse func(record) (string, any, error), cleanUserText func(string) string) (MessageRecord, error) {
+	record, err := decodeRecordLine(line)
+	if err != nil {
+		return MessageRecord{}, err
+	}
+	return normalizeMessageRecord(record, origin, parse, cleanUserText)
+}
+
+func decodeRecordLine(line []byte) (record, error) {
 	var row map[string]any
 	if err := json.Unmarshal(line, &row); err != nil {
-		return MessageRecord{}, fmt.Errorf("invalid transcript JSON: %w", err)
+		return record{}, fmt.Errorf("invalid transcript JSON: %w", err)
 	}
-	record := decodeRecord(row)
-	if origin == "codex" && record.kind == "event_msg" {
-		kind, _ := record.payload["type"].(string)
-		switch kind {
-		case "user_message", "agent_message":
-			return MessageRecord{legacyCodexEvent: kind}, nil
-		}
-	}
+	return decodeRecord(row), nil
+}
+
+func normalizeMessageRecord(record record, origin string, parse func(record) (string, any, error), cleanUserText func(string) string) (MessageRecord, error) {
 	role, content, err := parse(record)
 	if err != nil || (role != "user" && role != "assistant") {
 		return MessageRecord{}, err
 	}
-	if origin == "codex" {
-		if _, ok := content.(string); ok {
-			return MessageRecord{}, nil
-		}
-	}
 	text, err := textContent(content)
 	if err != nil {
 		return MessageRecord{}, fmt.Errorf("invalid %s message content: %w", origin, err)
-	}
-	if origin == "codex" && !hasTextContent(content) {
-		return MessageRecord{}, nil
 	}
 	if role == "user" {
 		text = cleanUserText(text)
@@ -74,19 +70,6 @@ func (record record) timestamps() (first, newest time.Time) {
 		}
 	}
 	return first, newest
-}
-
-func hasTextContent(v any) bool {
-	blocks, _ := v.([]any)
-	for _, raw := range blocks {
-		block, _ := raw.(map[string]any)
-		kind, _ := block["type"].(string)
-		switch kind {
-		case "text", "input_text", "output_text":
-			return true
-		}
-	}
-	return false
 }
 
 func textContent(v any) (string, error) {
