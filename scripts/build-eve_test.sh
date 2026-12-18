@@ -19,7 +19,10 @@ elif [[ "$1" == list ]]; then
   if [[ -f "$TEST_WORK/module-downloaded" && "${TEST_EMPTY_MODULE_DIR:-0}" != 1 ]]; then
     printf '%s/lucien\n' "$TEST_WORK"
   fi
-elif [[ "$1" != build ]]; then
+elif [[ "$1" == build ]]; then
+  [[ "${CGO_ENABLED:-}" == 1 ]] || { echo 'Production build must enable CGO' >&2; exit 1; }
+  touch "$TEST_WORK/go-build"
+else
   printf 'Unexpected go command: %s\n' "$*" >&2
   exit 1
 fi
@@ -44,7 +47,8 @@ grep -q 'EVE_LLAMA_FRESH=1' "$WORK/output"
 [[ "$(< "$EVE_LLAMA_BUILD_DIR/sentinel")" == preserve ]]
 [[ ! -e "$WORK/native-directory" ]]
 
-EVE_LLAMA_FRESH=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1
+CGO_ENABLED=0 EVE_LLAMA_FRESH=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/output" 2>&1
+[[ -f "$WORK/go-build" ]]
 [[ "$(< "$WORK/native-directory")" != "$EVE_LLAMA_BUILD_DIR" ]]
 [[ "$(< "$EVE_LLAMA_BUILD_DIR/sentinel")" == preserve ]]
 [[ -f "$WORK/project/dist/eve-libs-b12910/libllama.test" ]]
@@ -65,4 +69,4 @@ if TEST_EMPTY_MODULE_DIR=1 bash "$WORK/project/scripts/build-eve.sh" > "$WORK/ou
 fi
 grep -q 'Cannot locate Lucien native build script' "$WORK/output"
 [[ ! -e "$WORK/native-directory" ]]
-printf 'Build checkout recovery tests passed.\n'
+printf 'Build script tests passed.\n'

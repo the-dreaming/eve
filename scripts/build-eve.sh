@@ -43,7 +43,7 @@ LUCIEN_LLAMA_BUILD_DIR="$BUILD_DIR" LUCIEN_PORTABLE="${EVE_PORTABLE:-0}" \
 mkdir -p "$ROOT/dist"
 rm -rf "$ROOT/dist/eve-libs-b12910"
 cp -R "$BUILD_DIR/build/install/lib" "$ROOT/dist/eve-libs-b12910"
-CGO_ENABLED=0 go build -C "$ROOT" \
+CGO_ENABLED=1 go build -C "$ROOT" \
   -ldflags "-X eve/internal/buildinfo.Version=$VERSION -X eve/internal/buildinfo.Commit=$COMMIT -X eve/internal/buildinfo.Date=$BUILD_DATE" \
   -o "$ROOT/dist/eve" ./cmd/eve
 printf 'Built %s\n' "$ROOT/dist/eve"

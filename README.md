@@ -34,7 +34,7 @@ After setup, running `eve` with no arguments shows the current installation stat
 
 ## Build from source
 
-Requirements: Go 1.26+, Git, CMake, a C/C++ compiler, and the runtime prerequisites above. Generation, embeddings, and adaptive resource control use [Lucien](https://github.com/the-dreaming/lucien) and its `llama.cpp` runtime. Run `CGO_ENABLED=0 go test ./...` for unit tests and the isolated CLI uninstall integration test. The latter builds a real executable and uses a temporary home and simulated service manager; it does not change your installation.
+Requirements: Go 1.26+, Git, CMake, a C/C++ compiler, and the runtime prerequisites above. Generation, embeddings, and adaptive resource control use [Lucien](https://github.com/the-dreaming/lucien) and its `llama.cpp` runtime. The production build enables CGO for Lucien host telemetry, including on Darwin. Run `CGO_ENABLED=0 go test ./...` for unit tests and the isolated CLI uninstall integration test; these do not exercise CGO-enabled telemetry. The latter builds a real executable and uses a temporary home and simulated service manager; it does not change your installation.
 
 ```sh
 ./scripts/build-eve.sh
