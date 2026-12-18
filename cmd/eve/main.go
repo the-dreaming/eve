@@ -553,7 +553,7 @@ func serve() (resultErr error) {
 		},
 	})
 	applicationService.StartWorker(ctx)
-	server := &http.Server{Addr: settings.ListenAddress, Handler: handler, ReadHeaderTimeout: 3 * time.Second}
+	server := &http.Server{Addr: settings.ListenAddress, Handler: handler, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 30 * time.Second}
 	go shutdownOnContext(ctx, server)
 	listener, err := net.Listen("tcp", settings.ListenAddress)
 	if err != nil {

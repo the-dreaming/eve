@@ -5,25 +5,26 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const MaxSnapshotBytes = 8 << 20
 
 // Conversation is a snapshot independent of the originating client and its files.
 type Conversation struct {
-	ID          string
-	SessionID   string
-	Origin      string
-	Project     string
-	ContentHash string
-	SourceTime  time.Time
-	Messages    []Message
+	ID          string    `json:"id"`
+	SessionID   string    `json:"session_id"`
+	Origin      string    `json:"origin"`
+	Project     string    `json:"project"`
+	ContentHash string    `json:"content_hash"`
+	SourceTime  time.Time `json:"source_time"`
+	Messages    []Message `json:"messages"`
 }
 
 type Message struct {
-	Role      string
-	Text      string
-	Timestamp time.Time
+	Role      string    `json:"role"`
+	Text      string    `json:"text"`
+	Timestamp time.Time `json:"timestamp,omitempty"`
 }
 
 func (c Conversation) CanonicalContent() string {
@@ -55,7 +56,29 @@ func (c Conversation) Spine() string {
 	return strings.Join(parts, "\n\n")
 }
 
+func (captured Conversation) ValidateStrings() error {
+	for _, value := range []string{captured.ID, captured.SessionID, captured.Origin, captured.Project, captured.ContentHash} {
+		if !utf8.ValidString(value) {
+			return errors.New("invalid UTF-8 in conversation")
+		}
+	}
+	for _, message := range captured.Messages {
+		if !utf8.ValidString(message.Role) || !utf8.ValidString(message.Text) {
+			return errors.New("invalid UTF-8 in conversation")
+		}
+	}
+	return nil
+}
+
 func (captured Conversation) Validate() error {
+	if err := captured.ValidateStrings(); err != nil {
+		return err
+	}
+	for _, value := range []string{captured.ID, captured.SessionID, captured.Origin, captured.Project, captured.ContentHash} {
+		if strings.ContainsRune(value, '\x00') {
+			return errors.New("NUL in conversation identity")
+		}
+	}
 	if captured.ID == "" || captured.SessionID == "" || captured.Origin == "" || captured.ContentHash == "" {
 		return errors.New("conversation identity, origin and content hash are required")
 	}

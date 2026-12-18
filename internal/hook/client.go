@@ -1,7 +1,7 @@
 package hook
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -13,6 +13,7 @@ import (
 
 	"eve/internal/agent"
 	"eve/internal/api"
+	"eve/internal/eveclient"
 )
 
 type Profile struct {
@@ -51,28 +52,34 @@ func (adapter *Adapter) run(action, dataDirectory, listenAddress string, input i
 	if !found {
 		return
 	}
-	route, supported := routes[binding.Operation]
-	if !supported {
-		return
-	}
 	token, _ := os.ReadFile(filepath.Join(dataDirectory, "token"))
-	request, err := newRequest(listenAddress, route.endpoint, string(token), payload)
-	if err != nil {
-		return
-	}
 	if client == nil {
-		// Leave time for the hook process to exit before the host deadline.
 		client = &http.Client{Timeout: binding.RequestTimeout}
 	}
-	response, err := client.Do(request)
+	eve := eveclient.Client{Address: listenAddress, Token: string(token), HTTP: client}
+	request := eveclient.Request{Source: payload.Source, SessionID: payload.SessionID, Project: payload.Project, CWD: payload.CWD, Prompt: payload.Prompt, TranscriptPath: payload.Transcript}
+	var text string
+	switch binding.Operation {
+	case agent.Bootstrap:
+		text, err = eve.Bootstrap(context.Background(), request)
+	case agent.Recall:
+		text, err = eve.Recall(context.Background(), request)
+	case agent.Reset:
+		err = eve.Reset(context.Background(), request)
+	case agent.Digest:
+		err = eve.Digest(context.Background(), request)
+	default:
+		return
+	}
 	if err != nil {
 		if binding.Operation == agent.Digest {
 			fmt.Fprintf(os.Stderr, "eve hook digest: request failed (%v); digest may not have been queued\n", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "eve hook %s: %v\n", binding.Operation, err)
 		}
 		return
 	}
-	defer response.Body.Close()
-	writeResponse(output, binding, route, response)
+	_ = writeContextOutput(output, binding.Event, text)
 }
 
 func (adapter *Adapter) decode(input io.Reader) (api.HookPayload, string, error) {
@@ -96,35 +103,6 @@ func (adapter *Adapter) decode(input io.Reader) (api.HookPayload, string, error)
 	}
 	payload.Source = adapter.source
 	return payload, event, nil
-}
-
-func newRequest(address, endpoint, token string, payload api.HookPayload) (*http.Request, error) {
-	payloadBytes, err := json.Marshal(payload)
-	if err != nil {
-		return nil, err
-	}
-	request, err := http.NewRequest(http.MethodPost, "http://"+address+endpoint, bytes.NewReader(payloadBytes))
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
-	request.Header.Set("Content-Type", "application/json")
-	return request, nil
-}
-
-func writeResponse(output io.Writer, binding Binding, route operationRoute, response *http.Response) {
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
-		fmt.Fprintf(os.Stderr, "eve hook %s: service returned %s: %s\n", binding.Operation, response.Status, strings.TrimSpace(string(body)))
-		return
-	}
-	if !route.writesContext {
-		return
-	}
-	var result api.RecallResponse
-	if json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&result) == nil {
-		_ = writeContextOutput(output, binding.Event, result.Context)
-	}
 }
 
 func writeContextOutput(writer io.Writer, eventName, contextText string) error {

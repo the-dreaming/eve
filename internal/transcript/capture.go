@@ -22,10 +22,17 @@ type CaptureRequest struct {
 type Reader func(context.Context, CaptureRequest) (conversation.Conversation, error)
 
 type Capture struct {
-	read  Reader
-	slots chan struct{}
-	mu    sync.Mutex
-	gates map[captureSession]*captureGate
+	read    Reader
+	slots   chan struct{}
+	mu      sync.Mutex
+	gates   map[captureSession]*captureGate
+	origins map[string]*originGate
+}
+
+type originGate struct {
+	readers, waitingWriters, refs int
+	writer                        bool
+	changed                       chan struct{}
 }
 
 type captureSession struct{ origin, sessionID string }
@@ -40,14 +47,32 @@ type captureWaiter struct {
 
 func NewCapture(reader Reader) *Capture {
 	return &Capture{
-		read:  reader,
-		slots: make(chan struct{}, 2),
-		gates: make(map[captureSession]*captureGate),
+		read:    reader,
+		slots:   make(chan struct{}, 2),
+		gates:   make(map[captureSession]*captureGate),
+		origins: make(map[string]*originGate),
 	}
 }
 
 // Submit holds a session's place through acceptance so snapshots cannot enter the queue out of order.
 func (capture *Capture) Submit(ctx context.Context, request CaptureRequest, accept func(conversation.Conversation) error) error {
+	// Admission must precede all gate waits, including the origin-wide gate.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case capture.slots <- struct{}{}:
+		defer func() { <-capture.slots }()
+	default:
+		return ErrCaptureCapacity
+	}
+	// An empty native session ID is replaced by the transcript hash only after
+	// reading. Exclude other captures of this origin until its identity is known.
+	releaseOrigin, err := capture.acquireOrigin(ctx, request.Origin, request.SessionID == "")
+	if err != nil {
+		return err
+	}
+	defer releaseOrigin()
 	key := captureSession{origin: request.Origin, sessionID: request.SessionID}
 	release, err := capture.acquire(ctx, key)
 	if err != nil {
@@ -55,12 +80,6 @@ func (capture *Capture) Submit(ctx context.Context, request CaptureRequest, acce
 	}
 	defer release()
 
-	select {
-	case capture.slots <- struct{}{}:
-		defer func() { <-capture.slots }()
-	default:
-		return ErrCaptureCapacity
-	}
 	snapshot, err := capture.read(ctx, request)
 	if err != nil {
 		return ReadError{Err: err}
@@ -69,6 +88,82 @@ func (capture *Capture) Submit(ctx context.Context, request CaptureRequest, acce
 		return err
 	}
 	return accept(snapshot)
+}
+
+// SubmitSnapshot shares the session gate with file captures through acceptance.
+func (capture *Capture) SubmitSnapshot(ctx context.Context, snapshot conversation.Conversation, accept func(conversation.Conversation) error) error {
+	releaseOrigin, err := capture.acquireOrigin(ctx, snapshot.Origin, false)
+	if err != nil {
+		return err
+	}
+	defer releaseOrigin()
+	release, err := capture.acquire(ctx, captureSession{origin: snapshot.Origin, sessionID: snapshot.SessionID})
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return accept(snapshot)
+}
+
+func (capture *Capture) acquireOrigin(ctx context.Context, origin string, exclusive bool) (func(), error) {
+	capture.mu.Lock()
+	gate := capture.origins[origin]
+	if gate == nil {
+		gate = &originGate{changed: make(chan struct{})}
+		capture.origins[origin] = gate
+	}
+	gate.refs++
+	if exclusive {
+		gate.waitingWriters++
+	}
+	notify := func() { close(gate.changed); gate.changed = make(chan struct{}) }
+	for {
+		if err := ctx.Err(); err != nil {
+			if exclusive {
+				gate.waitingWriters--
+				notify()
+			}
+			gate.refs--
+			if gate.refs == 0 {
+				delete(capture.origins, origin)
+			}
+			capture.mu.Unlock()
+			return nil, err
+		}
+		if !gate.writer && ((exclusive && gate.readers == 0) || (!exclusive && gate.waitingWriters == 0)) {
+			if exclusive {
+				gate.waitingWriters--
+				gate.writer = true
+			} else {
+				gate.readers++
+			}
+			capture.mu.Unlock()
+			return func() {
+				capture.mu.Lock()
+				if exclusive {
+					gate.writer = false
+				} else {
+					gate.readers--
+				}
+				gate.refs--
+				notify()
+				if gate.refs == 0 {
+					delete(capture.origins, origin)
+				}
+				capture.mu.Unlock()
+			}, nil
+		}
+		changed := gate.changed
+		capture.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		}
+		capture.mu.Lock()
+	}
 }
 
 func (capture *Capture) acquire(ctx context.Context, key captureSession) (func(), error) {

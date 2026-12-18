@@ -14,18 +14,6 @@ type Binding struct {
 	RequestTimeout     time.Duration
 }
 
-type operationRoute struct {
-	endpoint      string
-	writesContext bool
-}
-
-var routes = map[agent.Operation]operationRoute{
-	agent.Bootstrap: {endpoint: "/bootstrap", writesContext: true},
-	agent.Recall:    {endpoint: "/recall", writesContext: true},
-	agent.Reset:     {endpoint: "/context/reset"},
-	agent.Digest:    {endpoint: "/digest"},
-}
-
 func (adapter *Adapter) selectBinding(action, event string) (Binding, bool) {
 	for _, binding := range adapter.bindings {
 		if string(binding.Operation) == action || strings.EqualFold(event, binding.Event) {

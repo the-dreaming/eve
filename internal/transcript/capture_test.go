@@ -49,10 +49,12 @@ func TestCaptureSubmitsSnapshotsInSessionOrder(t *testing.T) {
 	}
 	go submit("middle")
 	waitForCount(2)
-	go submit("new")
-	waitForCount(3)
+	submit("new")
+	if err := <-done; !errors.Is(err, ErrCaptureCapacity) {
+		t.Fatalf("third submission: %v", err)
+	}
 	close(unblock)
-	for _, expected := range []string{"old", "middle", "new"} {
+	for _, expected := range []string{"old", "middle"} {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}

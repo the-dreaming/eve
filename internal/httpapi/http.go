@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -64,13 +65,16 @@ type Dependencies struct {
 	Health        HealthInfo
 }
 
-type handler struct{ Dependencies }
+type handler struct {
+	Dependencies
+	snapshotSlots chan struct{}
+}
 
 var hookRecallPolicy = memory.RecallPolicy{MinimumQueryBytes: 12, Timeout: 2500 * time.Millisecond, Deduplicate: true, Audit: true}
 var cliRecallPolicy = memory.RecallPolicy{Timeout: 35 * time.Second}
 
 func New(token string, dependencies Dependencies) http.Handler {
-	server := handler{dependencies}
+	server := handler{Dependencies: dependencies, snapshotSlots: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", authenticate(token, func(writer http.ResponseWriter, request *http.Request) {
 		statistics, err := server.Repository.Statistics(request.Context())
@@ -91,6 +95,7 @@ func New(token string, dependencies Dependencies) http.Handler {
 	mux.HandleFunc("POST /bootstrap", authenticate(token, server.handleBootstrap))
 	mux.HandleFunc("POST /context/reset", authenticate(token, server.handleContextReset))
 	mux.HandleFunc("POST /digest", authenticate(token, server.handleDigest))
+	mux.HandleFunc("POST /digest/snapshot", authenticate(token, server.handleSnapshot))
 	mux.HandleFunc("POST /ingest", authenticate(token, server.handleIngest))
 	mux.HandleFunc("GET /sessions", authenticate(token, server.handleSessions))
 	mux.HandleFunc("GET /sessions/{id}", authenticate(token, server.handleSession))
@@ -305,12 +310,69 @@ func (server handler) handleDigest(writer http.ResponseWriter, request *http.Req
 		Path: payload.Transcript, Origin: payload.Source,
 		SessionID: payload.SessionID, Project: memory.ResolveProject(payload.Project, payload.CWD),
 	}
-	err := server.Capture.Submit(request.Context(), capture, func(snapshot conversation.Conversation) error {
-		server.Memory.ResetContext(knowledge.SessionKey{ID: snapshot.SessionID, Provider: snapshot.Origin})
-		return server.Conversations.EnqueueConversation(snapshot)
-	})
+	err := server.Capture.Submit(request.Context(), capture, server.acceptConversation)
 	if err != nil {
 		writeDigestFailure(writer, payload, err)
+		return
+	}
+	writeJSON(writer, map[string]bool{"queued": true})
+}
+
+func (server handler) acceptConversation(snapshot conversation.Conversation) error {
+	if err := snapshot.Validate(); err != nil {
+		return transcript.ReadError{Err: err}
+	}
+	server.Memory.ResetContext(knowledge.SessionKey{ID: snapshot.SessionID, Provider: snapshot.Origin})
+	return server.Conversations.EnqueueConversation(snapshot)
+}
+
+type snapshotCapture interface {
+	SubmitSnapshot(context.Context, conversation.Conversation, func(conversation.Conversation) error) error
+}
+
+func (server handler) handleSnapshot(writer http.ResponseWriter, request *http.Request) {
+	select {
+	case server.snapshotSlots <- struct{}{}:
+		defer func() { <-server.snapshotSlots }()
+	default:
+		http.Error(writer, "snapshot capacity exhausted", http.StatusServiceUnavailable)
+		return
+	}
+	request.Body = http.MaxBytesReader(writer, request.Body, 16<<20)
+	data, err := io.ReadAll(request.Body)
+	var snapshot conversation.Conversation
+	if err == nil {
+		snapshot, err = decodeSnapshot(data)
+	}
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		var networkError net.Error
+		switch {
+		case request.Context().Err() != nil:
+			http.Error(writer, request.Context().Err().Error(), http.StatusRequestTimeout)
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			http.Error(writer, err.Error(), http.StatusRequestTimeout)
+		case errors.As(err, &networkError) && networkError.Timeout():
+			http.Error(writer, "snapshot body read timed out", http.StatusRequestTimeout)
+		case errors.As(err, &tooLarge):
+			http.Error(writer, "snapshot request exceeds size limit", http.StatusRequestEntityTooLarge)
+		default:
+			http.Error(writer, "invalid snapshot", http.StatusBadRequest)
+		}
+		return
+	}
+	if err := snapshot.Validate(); err != nil {
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	capture, ok := server.Capture.(snapshotCapture)
+	if !ok {
+		http.Error(writer, "snapshot capture unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	err = capture.SubmitSnapshot(request.Context(), snapshot, server.acceptConversation)
+	if err != nil {
+		writeDigestFailure(writer, api.HookPayload{Source: snapshot.Origin, SessionID: snapshot.SessionID}, err)
 		return
 	}
 	writeJSON(writer, map[string]bool{"queued": true})

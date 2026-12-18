@@ -1230,6 +1230,38 @@ func TestDigestPersistsOnlyAvailableMessageTimestamps(t *testing.T) {
 	}
 }
 
+func TestEnqueueConversationOwnsSnapshot(t *testing.T) {
+	svc := NewWithQueueCapacity(Dependencies{}, 1)
+	messages := []conversation.Message{{Role: "user", Text: "original"}}
+	original := conversation.Conversation{ID: "id", SessionID: "session", Origin: "provider", ContentHash: "hash", SourceTime: time.Now(), Messages: messages}
+	if err := svc.EnqueueConversation(original); err != nil {
+		t.Fatal(err)
+	}
+	messages[0].Role = "assistant"
+	messages[0].Text = "reused"
+	original.Messages = append(original.Messages, conversation.Message{Role: "user", Text: "later"})
+	queued := <-svc.queue
+	if len(queued.Messages) != 1 || queued.Messages[0].Role != "user" || queued.Messages[0].Text != "original" {
+		t.Fatalf("queued snapshot changed: %+v", queued.Messages)
+	}
+}
+
+func TestSnapshotHTTPWithRealQueue(t *testing.T) {
+	svc := NewWithQueueCapacity(Dependencies{}, 1)
+	mem := memory.New(nil, nil, nil)
+	handler := httpapi.New("secret", httpapi.Dependencies{Memory: mem, Conversations: svc, Capture: transcriptadapter.NewCapture(nil)})
+	snapshot := conversation.Conversation{ID: "id", SessionID: "session", Origin: "provider", ContentHash: "hash", SourceTime: time.Now(), Messages: []conversation.Message{{Role: "user", Text: "original"}}}
+	response := requestJSON(t, handler, http.MethodPost, "/digest/snapshot", "secret", snapshot)
+	if response.Code != http.StatusOK {
+		t.Fatalf("submit = %d %s", response.Code, response.Body.String())
+	}
+	snapshot.Messages[0].Text = "reused"
+	queued := <-svc.queue
+	if len(queued.Messages) != 1 || queued.Messages[0].Text != "original" {
+		t.Fatalf("queued snapshot changed: %+v", queued.Messages)
+	}
+}
+
 func TestEnqueueConversationRequiresSourceTime(t *testing.T) {
 	svc := New(Dependencies{})
 	c := conversation.Conversation{ID: "id", SessionID: "s", Origin: "x", ContentHash: "h", Messages: []conversation.Message{{Role: "user", Text: "hello"}}}
