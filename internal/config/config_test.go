@@ -4,7 +4,22 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+
+	"eve/internal/integrations"
 )
+
+func TestDefaultIntegrationsMatchCatalog(t *testing.T) {
+	definitions := integrations.Definitions()
+	defaults := Default().Integrations
+	if len(defaults) != len(definitions) {
+		t.Fatalf("default integrations = %v; catalog has %d definitions", defaults, len(definitions))
+	}
+	for index, definition := range definitions {
+		if defaults[index] != definition.Name {
+			t.Fatalf("default integration %d = %q; want %q", index, defaults[index], definition.Name)
+		}
+	}
+}
 
 func TestSaveAndLoadCustomConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "config.json")

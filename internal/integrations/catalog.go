@@ -11,6 +11,7 @@ import (
 	"eve/internal/agent"
 	"eve/internal/conversation"
 	"eve/internal/hook"
+	"eve/internal/integrations/pi"
 	"eve/internal/transcript"
 )
 
@@ -34,6 +35,7 @@ var commandBindings = []hook.Binding{
 var catalog = []entry{
 	jsonHookClient("codex", "Codex", ".codex/hooks.json", "event", transcript.DecodeCodex, commandBindings),
 	jsonHookClient("claude", "Claude Code", ".claude/settings.json", "hook_event_name", transcript.DecodeClaude, commandBindings),
+	{Definition: agent.Definition{Name: "pi", Label: "Pi", Executable: "pi", Installer: pi.Installer{}}},
 }
 
 func jsonHookClient(name, label, configPath, eventField string, decoder transcript.LineDecoder, bindings []hook.Binding) entry {

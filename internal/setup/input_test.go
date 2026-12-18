@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -27,12 +28,38 @@ func TestSetupAcceptsCustomModelAndCodexOnly(t *testing.T) {
 }
 
 func TestSetupKeepsDefaultsOnBlankInput(t *testing.T) {
-	result, err := askConfiguration(strings.NewReader("\n\n"), &bytes.Buffer{}, appconfig.Default())
+	defaults := appconfig.Default()
+	result, err := askConfiguration(strings.NewReader("\n\n"), &bytes.Buffer{}, defaults)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Embedding.URI != appconfig.DefaultEmbeddingURI || len(result.Integrations) != 2 || result.Generation == nil {
+	if result.Embedding.URI != appconfig.DefaultEmbeddingURI || !slices.Equal(result.Integrations, defaults.Integrations) || result.Generation == nil {
 		t.Fatalf("defaults were not preserved: %#v", result)
+	}
+}
+
+func TestSetupPiSelectionAndDefault(t *testing.T) {
+	var output bytes.Buffer
+	defaults := appconfig.Default()
+	result, err := askConfiguration(strings.NewReader("\n\n"), &output, defaults)
+	if err != nil || !result.Enabled("pi") || !strings.Contains(output.String(), "[x] 3. Pi") {
+		t.Fatalf("default selection: %+v, %v; output %s", result, err, output.String())
+	}
+	result, err = askConfiguration(strings.NewReader("\npi\n"), &bytes.Buffer{}, defaults)
+	if err != nil || len(result.Integrations) != 1 || !result.Enabled("pi") {
+		t.Fatalf("Pi selection: %+v, %v", result, err)
+	}
+	result, err = askConfiguration(strings.NewReader("\n\n"), &bytes.Buffer{}, result)
+	if err != nil || len(result.Integrations) != 1 || !result.Enabled("pi") {
+		t.Fatalf("saved selection: %+v, %v", result, err)
+	}
+	result, err = askConfiguration(strings.NewReader("\n1\n"), &bytes.Buffer{}, defaults)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err = askConfiguration(strings.NewReader("\n\n"), &bytes.Buffer{}, result)
+	if err != nil || len(result.Integrations) != 1 || result.Enabled("pi") {
+		t.Fatalf("saved selection excluding Pi: %+v, %v", result, err)
 	}
 }
 
